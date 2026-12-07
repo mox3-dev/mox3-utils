@@ -48,6 +48,7 @@ class SyncProductionPostgresGuardTest extends TestCase
             'target-connection' => [['--target-connection' => 'pglocal'], '--target-connection'],
             'databases' => [['--databases' => ['a']], '--databases'],
             'strip-foreign-keys' => [['--strip-foreign-keys' => true], '--strip-foreign-keys'],
+            'read-only-source' => [['--read-only-source' => true], '--read-only-source'],
             'trim-logs' => [['--trim-logs' => true], '--trim-logs'],
             'trim-table' => [['--trim-table' => ['a:b']], '--trim-table'],
             'log-days' => [['--log-days' => '10'], '--log-days'],
@@ -158,7 +159,7 @@ class SyncProductionPostgresGuardTest extends TestCase
 
         foreach ([[], ['--dump-only' => true], ['--force' => true]] as $options) {
             $this->artisan('db:sync-production', ['--source-connection' => 'prodguard'] + $options)
-                ->expectsOutputToContain('does not run in a production environment')
+                ->expectsOutputToContain('does not run in a production app')
                 ->assertExitCode(1);
         }
     }

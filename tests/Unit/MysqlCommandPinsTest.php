@@ -4,6 +4,7 @@ namespace Mox3\Utils\Tests\Unit;
 
 use Mox3\Utils\DbSync\AccessSettings;
 use Mox3\Utils\DbSync\ShellCommands;
+use Mox3\Utils\DbSync\StdinCommand;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -119,73 +120,81 @@ class MysqlCommandPinsTest extends TestCase
 
     public function test_pins_sshdump(): void
     {
-        $this->assertSame(
-            'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s <<\'MOXDUMP\' | gzip > \'/tmp/d.sql.gz\'
-CNF="$(mktemp)" || exit 1
+        $this->assertEquals(
+            new StdinCommand(
+                'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s | gzip > \'/tmp/d.sql.gz\'',
+                'CNF="$(mktemp)" || exit 1
 chmod 600 "$CNF"
 printf \'%s\' \'W2NsaWVudF0KdXNlcj0iZGJ1IgpwYXNzd29yZD0icCd3XCJkIgo=\' | base64 -d > "$CNF"
 DB="$(printf \'%s\' \'YXBw\' | base64 -d)"
-mysqldump --defaults-extra-file="$CNF" --opt -- "$DB"
+mysqldump --defaults-extra-file="$CNF" --opt -- "$DB" </dev/null
 rc=$?
 rm -f "$CNF"
 exit $rc
-MOXDUMP',
+'
+            ),
             ShellCommands::sshDumpCommand('user@host', 'app', '--opt', 'dbu', "p'w\"d", '/tmp/d.sql.gz')
         );
     }
 
     public function test_pins_sshdumpign(): void
     {
-        $this->assertSame(
-            'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s <<\'MOXDUMP\' | gzip > \'/tmp/d.sql.gz\'
-CNF="$(mktemp)" || exit 1
+        $this->assertEquals(
+            new StdinCommand(
+                'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s | gzip > \'/tmp/d.sql.gz\'',
+                'CNF="$(mktemp)" || exit 1
 chmod 600 "$CNF"
 printf \'%s\' \'W2NsaWVudF0KdXNlcj0iZGJ1IgpwYXNzd29yZD0icHciCg==\' | base64 -d > "$CNF"
 DB="$(printf \'%s\' \'YXBw\' | base64 -d)"
 IGN_RAW="$(printf \'%s\' \'bG9ncwphdWRpdA==\' | base64 -d)"
 IGNARGS=()
 while IFS= read -r t; do [ -n "$t" ] && IGNARGS+=(--ignore-table="$DB.$t"); done <<< "$IGN_RAW"
-mysqldump --defaults-extra-file="$CNF" --opt "${IGNARGS[@]}" -- "$DB"
+mysqldump --defaults-extra-file="$CNF" --opt "${IGNARGS[@]}" -- "$DB" </dev/null
 rc=$?
 rm -f "$CNF"
 exit $rc
-MOXDUMP',
+'
+            ),
             ShellCommands::sshDumpCommand('user@host', 'app', '--opt', 'dbu', 'pw', '/tmp/d.sql.gz', ['logs', 'audit'])
         );
     }
 
     public function test_pins_sshappend(): void
     {
-        $this->assertSame(
-            'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s <<\'MOXDUMP\' | gzip >> \'/tmp/d.sql.gz\'
-CNF="$(mktemp)" || exit 1
+        $this->assertEquals(
+            new StdinCommand(
+                'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s | gzip >> \'/tmp/d.sql.gz\'',
+                'CNF="$(mktemp)" || exit 1
 chmod 600 "$CNF"
 printf \'%s\' \'W2NsaWVudF0KdXNlcj0iZGJ1IgpwYXNzd29yZD0icHciCg==\' | base64 -d > "$CNF"
 DB="$(printf \'%s\' \'YXBw\' | base64 -d)"
 TBL="$(printf \'%s\' \'bG9ncw==\' | base64 -d)"
 WHERE="$(printf \'%s\' \'Y3JlYXRlZF9hdCA+PSAx\' | base64 -d)"
-mysqldump --defaults-extra-file="$CNF" --opt --where="$WHERE" -- "$DB" "$TBL"
+mysqldump --defaults-extra-file="$CNF" --opt --where="$WHERE" -- "$DB" "$TBL" </dev/null
 rc=$?
 rm -f "$CNF"
 exit $rc
-MOXDUMP',
+'
+            ),
             ShellCommands::sshAppendCommand('user@host', 'app', 'logs', '--opt', 'dbu', 'pw', 'created_at >= 1', '/tmp/d.sql.gz')
         );
     }
 
     public function test_pins_sshquery(): void
     {
-        $this->assertSame(
-            'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s <<\'MOXQUERY\'
-CNF="$(mktemp)" || exit 1
+        $this->assertEquals(
+            new StdinCommand(
+                'ssh -o StrictHostKeyChecking=no \'user@host\' bash -s',
+                'CNF="$(mktemp)" || exit 1
 chmod 600 "$CNF"
 printf \'%s\' \'W2NsaWVudF0KdXNlcj0iZGJ1IgpwYXNzd29yZD0icHciCg==\' | base64 -d > "$CNF"
 SQL="$(printf \'%s\' \'U0VMRUNUIDE=\' | base64 -d)"
-mysql --defaults-extra-file="$CNF" -N -e "$SQL"
+mysql --defaults-extra-file="$CNF" -N -e "$SQL" </dev/null
 rc=$?
 rm -f "$CNF"
 exit $rc
-MOXQUERY',
+'
+            ),
             ShellCommands::sshQueryCommand('user@host', 'dbu', 'pw', 'SELECT 1')
         );
     }

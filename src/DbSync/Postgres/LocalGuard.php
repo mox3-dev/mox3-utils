@@ -3,6 +3,7 @@
 namespace Mox3\Utils\DbSync\Postgres;
 
 use Mox3\Utils\DbSync\AccessSettings;
+use Mox3\Utils\DbSync\SyncGuard;
 
 /**
  * Decides whether a Postgres database may be replaced. Judges the TARGET only;
@@ -13,42 +14,19 @@ use Mox3\Utils\DbSync\AccessSettings;
 final class LocalGuard
 {
     /**
-     * The command never runs in production, dump-only included.
-     *
-     * @return list<string>
-     */
-    public static function productionProblems(string ...$environments): array
-    {
-        foreach ($environments as $env) {
-            if (in_array(strtolower(trim($env)), ['production', 'prod'], true)) {
-                return ['db:sync-production does not run in a production environment.'];
-            }
-        }
-
-        return [];
-    }
-
-    /**
      * Problems visible from configuration alone (no connection needed).
      *
      * @param  list<string>  $localHosts
      * @return list<string>
      */
-    public static function configProblems(string $appEnv, AccessSettings $target, array $localHosts, string $maintenanceDatabase): array
+    public static function configProblems(AccessSettings $target, array $localHosts, string $maintenanceDatabase): array
     {
         $problems = [];
-        $env = strtolower(trim($appEnv));
-
-        if ($env === 'production' || $env === 'prod') {
-            $problems[] = "APP_ENV is [{$appEnv}]; the sync never replaces a database in a production environment.";
-        }
-
-        if ($target->access !== 'direct') {
-            $problems[] = "The target connection uses access [{$target->access}]; the target must be reached directly, never through ssh or a tunnel.";
-        }
-
-        if (! self::isLocalHost($target->host, $localHosts)) {
-            $problems[] = "The target host [{$target->host}] is not local. Use a loopback address or a socket, or list the host in mox3-utils.local_hosts if it really is this machine.";
+        $refusal = $target->isDirect()
+            ? SyncGuard::localTargetRefusal($target, $localHosts)
+            : "The target connection uses access [{$target->access}]; the target must be reached directly, never through ssh or a tunnel.";
+        if ($refusal !== null) {
+            $problems[] = $refusal;
         }
 
         $db = $target->database;
@@ -76,7 +54,7 @@ final class LocalGuard
 
         if ($serverAddr !== null) {
             $addr = preg_replace('#/(32|128)$#', '', trim($serverAddr));
-            if (! self::isLocalHost((string) $addr, $localHosts)) {
+            if (! self::isLocalAddress((string) $addr, $localHosts)) {
                 $problems[] = "The target server answers on address [{$serverAddr}], which is not local (a forwarded port to another machine?). List it in mox3-utils.local_hosts only if it really is this machine.";
             }
         }
@@ -99,52 +77,15 @@ final class LocalGuard
     }
 
     /** @param  list<string>  $localHosts */
-    private static function isLocalHost(string $host, array $localHosts): bool
+    private static function isLocalAddress(string $addr, array $localHosts): bool
     {
-        $h = strtolower(trim($host));
-
-        // libpq reads a comma as a list of hosts to try in turn.
-        if (str_contains($h, ',')) {
-            return false;
-        }
-
-        if ($h === '' || $h[0] === '/' || $h === 'localhost') {
-            return true;
-        }
-        if (self::isLoopbackIp($h)) {
-            return true;
-        }
-
         foreach ($localHosts as $entry) {
-            $e = strtolower(trim((string) $entry));
-            if ($e !== '' && $e === $h) {
+            if (is_string($entry) && strcasecmp(trim($entry), $addr) === 0) {
                 return true;
             }
         }
 
-        return false;
-    }
-
-    private static function isLoopbackIp(string $h): bool
-    {
-        if (strlen($h) > 2 && $h[0] === '[' && substr($h, -1) === ']') {
-            $h = substr($h, 1, -1);
-        }
-        if (filter_var($h, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-            return explode('.', $h)[0] === '127';
-        }
-        if (filter_var($h, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
-            return false;
-        }
-        $bin = inet_pton($h);
-        if ($bin === false) {
-            return false;
-        }
-        if ($bin === str_repeat("\0", 15)."\x01") {
-            return true;
-        }
-
-        // ::ffff:127.x.x.x
-        return substr($bin, 0, 12) === str_repeat("\0", 10)."\xff\xff" && $bin[12] === "\x7f";
+        // Not isLoopbackOrSocket('') here: a TCP address that came back empty proves nothing.
+        return $addr !== '' && SyncGuard::isLoopbackOrSocket($addr);
     }
 }

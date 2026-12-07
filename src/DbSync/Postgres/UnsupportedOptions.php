@@ -40,6 +40,10 @@ final class UnsupportedOptions
             $problems[] = '--trim-table is not supported for Postgres: pg_dump has no row filter, so a trimmed dump cannot be made safely.';
         }
 
+        if (! empty($options['read-only-source'])) {
+            $problems[] = '--read-only-source is not supported for Postgres: the source session is already read-only.';
+        }
+
         if ($logDaysPassed) {
             $problems[] = '--log-days is not supported for Postgres: there is no log trimming, so a retention window has no meaning.';
         }

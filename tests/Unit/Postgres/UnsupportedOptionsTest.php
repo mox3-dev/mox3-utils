@@ -28,6 +28,7 @@ class UnsupportedOptionsTest extends TestCase
             'databases' => [['databases' => ['a']], false, '--databases'],
             'strip-foreign-keys' => [['strip-foreign-keys' => true], false, '--strip-foreign-keys'],
             'trim-logs' => [['trim-logs' => true], false, '--trim-logs'],
+            'read-only-source' => [['read-only-source' => true], false, 'already read-only'],
             'trim-table' => [['trim-table' => ['a:b']], false, '--trim-table'],
             'log-days' => [['log-days' => '30'], true, '--log-days'],
             'data-only' => [['data-only' => true], false, '--data-only'],
