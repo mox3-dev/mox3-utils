@@ -349,7 +349,7 @@ final class Harness
             echo "$*" >> "$H/ssh.log"
             shift
             [ -f "$H/flags/ssh-exit" ] && { echo "Connection refused" >&2; exit 255; }
-            export WP_CLI_CONFIG_PATH=/dev/null/none HOME="$H/remote"
+            export WP_CLI_CONFIG_PATH=/dev/null/none HOME="$H/remote" PATH="$H/remote-bin:$PATH"
             cd "$H/remote"
             case "$*" in
                 *"db export"*)
@@ -360,6 +360,14 @@ final class Harness
                     ;;
             esac
             exec sh -c "$*"
+            SH);
+
+        // WP Engine's wp: it looks at the folder it runs in, not at --path, and
+        // complains on stdout.
+        mkdir("{$this->dir}/remote-bin");
+        $this->script('../remote-bin/wp', <<<'SH'
+            [ "$(pwd -P)" = "$H/remote" ] && { echo "ERROR: Unable to determine the document root."; exit 3; }
+            exec "$H/bin/wp" "$@"
             SH);
 
         // Test hooks in front of the real clients, on the local side.
