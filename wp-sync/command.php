@@ -14,7 +14,7 @@ WP_CLI::add_command('mox3 pull', static function (array $args, array $assoc): vo
 
     try {
         $sync = new Mox3\WpSync\Sync(ABSPATH, (string) realpath($GLOBALS['argv'][0]), static fn (string $line) => WP_CLI::log($line));
-        $sync->run(isset($assoc['dump-only']));
+        $sync->run(isset($assoc['dump-only']), Mox3\WpSync\Sync::replaceOption($assoc, $GLOBALS['argv']));
     } catch (Throwable $e) {
         WP_CLI::error($e->getMessage());
     }
@@ -28,5 +28,11 @@ WP_CLI::add_command('mox3 pull', static function (array $args, array $assoc): vo
         'name' => 'dump-only',
         'optional' => true,
         'description' => 'Download and check the production dump, then stop. Changes no database.',
+    ], [
+        'type' => 'assoc',
+        'name' => 'replace',
+        'value' => ['name' => 'database', 'optional' => false],
+        'optional' => true,
+        'description' => 'Replace this local database without asking. It has to be the name of the one the pull would replace. All other checks, the backup and the restore stay. An agent uses it only after the owner says yes to that one import.',
     ]],
 ]);

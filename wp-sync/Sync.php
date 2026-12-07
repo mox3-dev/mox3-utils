@@ -40,10 +40,41 @@ final class Sync
         });
     }
 
-    public function run(bool $dumpOnly): void
+    /**
+     * The database named by --replace, or null without it. The option has to be typed
+     * for each pull: a wp-cli config file can give any command standing options, and
+     * those reach $assoc but not $argv.
+     *
+     * @param  array<string, mixed>  $assoc
+     * @param  list<string>  $argv
+     */
+    public static function replaceOption(array $assoc, array $argv): ?string
+    {
+        $typed = array_values(preg_grep('/\A--replace(=|\z)/', $argv));
+        if (! array_key_exists('replace', $assoc) && ! $typed) {
+            return null;
+        }
+        if (count($typed) > 1) {
+            throw new RuntimeException('Give --replace once.');
+        }
+        if (! $typed || $typed[0] !== '--replace='.(is_string($assoc['replace'] ?? null) ? $assoc['replace'] : '')) {
+            throw new RuntimeException('--replace works only on the command line, as --replace=<database>. Nothing was replaced.');
+        }
+        if ($typed[0] === '--replace=') {
+            throw new RuntimeException('--replace needs the name of the local database.');
+        }
+        if (isset($assoc['dump-only'])) {
+            throw new RuntimeException('--replace and --dump-only cannot be combined.');
+        }
+
+        return $assoc['replace'];
+    }
+
+    /** @param ?string $replace the database to replace without asking */
+    public function run(bool $dumpOnly, ?string $replace = null): void
     {
         try {
-            $this->pull($dumpOnly);
+            $this->pull($dumpOnly, $replace);
         } catch (Throwable $e) {
             if ($this->restoreFrom !== null) {
                 $this->say('Failed: '.$e->getMessage());
@@ -63,12 +94,15 @@ final class Sync
         }
     }
 
-    private function pull(bool $dumpOnly): void
+    private function pull(bool $dumpOnly, ?string $replace): void
     {
         $this->workIn($this->home());
 
         // 1. Local.
         $local = $this->checkLocal(! $dumpOnly);
+        if ($replace !== null && $replace !== $local['db_name']) {
+            throw new RuntimeException("--replace names '{$replace}', but this site's database is '{$local['db_name']}'. Nothing was replaced.");
+        }
         $this->workIn($this->home()."/{$local['db_name']}");
         $this->lock = fopen("{$this->dir}/lock", 'c') ?: null;
         if (! $this->lock || ! flock($this->lock, LOCK_EX | LOCK_NB)) {
@@ -102,7 +136,7 @@ final class Sync
             "To:       {$local['home']}",
             "Database: {$local['db_name']} on {$local['db_host']} (everything in it is replaced)",
             "Backup:   {$backup}",
-        ]);
+        ], $local['db_name'], $replace);
 
         // 5. Back up.
         $this->backup($backup, $prefix);
@@ -335,10 +369,15 @@ final class Sync
     }
 
     /** @param list<string> $lines */
-    private function confirm(array $lines): void
+    private function confirm(array $lines, string $database, ?string $replace): void
     {
+        if ($replace === $database) {
+            array_map($this->say(...), $lines);
+
+            return;
+        }
         if (! posix_isatty(STDIN)) {
-            throw new RuntimeException('A pull has to be confirmed at a terminal.');
+            throw new RuntimeException("A pull has to be confirmed at a terminal. Without one, --replace={$database} does it, with the owner's yes to this import.");
         }
         array_map($this->say(...), $lines);
         fwrite(STDOUT, 'Replace the local database? [y/N] ');
