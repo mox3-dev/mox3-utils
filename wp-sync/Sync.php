@@ -16,6 +16,9 @@ final class Sync
     /** Set while the local database may be half replaced: the backup to go back to. */
     private ?string $restoreFrom = null;
 
+    /** @var ?resource held until the process ends, so through a restore too */
+    private $lock = null;
+
     /** @var list<string> files to delete however the run ends */
     private array $temporary = [];
 
@@ -25,7 +28,16 @@ final class Sync
         $this->root = rtrim($root, '/');
         $this->shell = new Shell;
         // For the endings no catch sees, such as running out of memory.
-        register_shutdown_function(fn () => $this->restore());
+        register_shutdown_function(function (): void {
+            $this->shell->stop();
+            try {
+                $this->restore();
+            } catch (Throwable $e) {
+                $this->say($e->getMessage());
+            } finally {
+                $this->tidy();
+            }
+        });
     }
 
     public function run(bool $dumpOnly): void
@@ -40,9 +52,14 @@ final class Sync
             }
             throw $e;
         } finally {
-            foreach ($this->temporary as $file) {
-                is_file($file) && unlink($file);
-            }
+            $this->tidy();
+        }
+    }
+
+    private function tidy(): void
+    {
+        foreach ($this->temporary as $file) {
+            is_file($file) && unlink($file);
         }
     }
 
@@ -53,8 +70,8 @@ final class Sync
         // 1. Local.
         $local = $this->checkLocal(! $dumpOnly);
         $this->workIn($this->home()."/{$local['db_name']}");
-        $lock = fopen("{$this->dir}/lock", 'c');
-        if (! $lock || ! flock($lock, LOCK_EX | LOCK_NB)) {
+        $this->lock = fopen("{$this->dir}/lock", 'c') ?: null;
+        if (! $this->lock || ! flock($this->lock, LOCK_EX | LOCK_NB)) {
             throw new RuntimeException('Another pull into this database is running.');
         }
 
@@ -130,7 +147,11 @@ final class Sync
     /** @return array<string, mixed> what the local site says about itself, all of it acceptable */
     private function checkLocal(bool $safety): array
     {
-        $result = $this->wp(['eval-file', __DIR__.'/probe.php', '--skip-plugins', '--skip-themes']);
+        // This load is what finds out whether the safety file works, so it brings its
+        // own block: WP-Cron would otherwise call whatever address the database holds.
+        $block = "defined('DISABLE_WP_CRON')||define('DISABLE_WP_CRON',true);"
+            ."\$GLOBALS['wp_filter']['pre_http_request'][1][]=['function'=>fn()=>new WP_Error('mox3_probe','blocked'),'accepted_args'=>0];";
+        $result = $this->wp(['eval-file', __DIR__.'/probe.php', '--skip-plugins', '--skip-themes', "--exec={$block}"]);
         $local = preg_match('/^MOX3PROBE (\S+)$/m', $result['out'], $match) ? json_decode((string) base64_decode($match[1]), true) : null;
         if (! is_array($local)) {
             throw new RuntimeException("The local WordPress at {$this->root} does not load: {$result['err']}");
@@ -185,12 +206,19 @@ final class Sync
     /** WP-CLI being covered says nothing about the web server. */
     private function checkWeb(array $local): void
     {
+        $host = (string) parse_url($local['home'], PHP_URL_HOST);
+        $ips = gethostbynamel($host) ?: [];
+        if (! $ips || array_filter($ips, static fn (string $ip): bool => ! str_starts_with($ip, '127.'))) {
+            throw new RuntimeException("{$local['home']} is not on this machine (".(implode(', ', $ips) ?: 'no address').').');
+        }
+
         $seen = '';
         $curl = curl_init($local['home'].'/?mox3-safety='.bin2hex(random_bytes(8)));
         curl_setopt_array($curl, [
             CURLOPT_PROXY => '',
+            CURLOPT_CONNECT_TO => ["::{$ips[0]}:"],
             CURLOPT_TIMEOUT => 30,
-            // A .test certificate is self-signed. The address is checked instead.
+            // A .test certificate is self-signed. It only ever connects to this machine.
             CURLOPT_SSL_VERIFYPEER => false,
             CURLOPT_SSL_VERIFYHOST => 0,
             CURLOPT_WRITEFUNCTION => static fn ($curl, string $data): int => strlen($data),
@@ -203,11 +231,6 @@ final class Sync
             },
         ]);
         curl_exec($curl);
-        $ip = (string) curl_getinfo($curl, CURLINFO_PRIMARY_IP);
-
-        if ($ip !== '::1' && ! str_starts_with($ip, '127.')) {
-            throw new RuntimeException("{$local['home']} is not answered by this machine".($ip === '' ? ' (no answer).' : " ({$ip})."));
-        }
         if (! hash_equals(hash('sha256', $local['db_host'].'|'.$local['db_name']), $seen)) {
             throw new RuntimeException("The safety file is not active for web requests to {$local['home']}.");
         }
@@ -396,7 +419,10 @@ final class Sync
 
         $sql = '';
         foreach ($found['column'] ?? [] as $column) {
-            [$table, $field] = explode('.', $column, 2);
+            if (! preg_match('/\A([A-Za-z0-9_$-]+)\.([A-Za-z0-9_$ -]+)\z/', $column, $match)) {
+                throw new RuntimeException("Unsupported column name: {$column}");
+            }
+            [, $table, $field] = $match;
             $tests = array_map(static fn (string $url): string => "INSTR(CAST(`{$field}` AS BINARY),0x".bin2hex($url).')', $old);
             $sql .= "SELECT 'mox3','left','{$column}' FROM `{$table}` WHERE ".implode(' OR ', $tests)." LIMIT 1;\n";
         }

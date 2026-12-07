@@ -19,12 +19,20 @@ final class UnitTest extends TestCase
     /** @var list<string> */
     private array $files = [];
 
+    protected function setUp(): void
+    {
+        if (! function_exists('pcntl_exec') || ! function_exists('posix_setsid')) {
+            $this->markTestSkipped('no pcntl or posix');
+        }
+    }
+
     protected function tearDown(): void
     {
         array_map(unlink(...), array_filter($this->files, is_file(...)));
         pcntl_signal(SIGINT, SIG_DFL);
         pcntl_signal(SIGTERM, SIG_DFL);
         pcntl_signal(SIGHUP, SIG_DFL);
+        pcntl_signal(SIGQUIT, SIG_DFL);
     }
 
     public static function badTargets(): array
@@ -92,6 +100,7 @@ final class UnitTest extends TestCase
             'create database' => [str_replace('INSERT', "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `x`;\nINSERT", self::GOOD), 'outside its own database'],
             'drop database' => [str_replace('INSERT', "/*!40000 DROP DATABASE IF EXISTS `x`*/;\nINSERT", self::GOOD), 'outside its own database'],
             'global' => [str_replace('INSERT', "SET @@GLOBAL.read_only=0;\nINSERT", self::GOOD), 'outside its own database'],
+            'indented gtid' => [str_replace('INSERT', " set @@global.gtid_purged='x';\nINSERT", self::GOOD), 'outside its own database'],
             'missing table' => [str_replace('wp_options', 'wp_x', self::GOOD), 'missing: wp_options'],
         ];
     }

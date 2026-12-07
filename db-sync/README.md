@@ -5,7 +5,7 @@ to a remote target):
 
 - **Laravel projects** — the `db:sync-production` Artisan command, shipped by the
   `mox3-dev/mox3-utils` Composer package.
-- **WordPress / non-Laravel projects** — the `sync-db.sh` bash script (config-file driven).
+- **WordPress sites**: [`wp mox3 pull`](../wp-sync/README.md).
 
 ## Laravel: `db:sync-production` (Composer package)
 

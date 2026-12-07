@@ -366,7 +366,7 @@ final class Harness
         foreach (['mysql', 'mysqldump'] as $program) {
             $real = escapeshellarg(self::which($program));
             $this->script($program, <<<SH
-                case "\$PWD" in "\$H"/remote*) ;; *) if [ -f "\$H/flags/fail-{$program}" ]; then echo "injected {$program} failure" >&2; exit 7; fi;; esac
+                case "\$PWD" in "\$H"/remote*) ;; *) if [ -f "\$H/flags/fail-{$program}" ]; then echo "injected {$program} failure" >&2; exit 7; fi; [ -f "\$H/flags/slow-{$program}" ] && sleep 1;; esac
                 exec {$real} "\$@"
                 SH);
         }

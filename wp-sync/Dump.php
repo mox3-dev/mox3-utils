@@ -10,7 +10,12 @@ final class Dump
     /** MariaDB's first line, which a MySQL client rejects. */
     private const SANDBOX = '#\A/\*M?!999999\\\\- enable the sandbox mode \*/\s*\z#';
 
+    private const GTID = 'SET @@GLOBAL.GTID_PURGED=';
+
     /**
+     * Catches accidents, such as a dump of several databases. It is no defense against
+     * a hostile server, whose dump runs with the local database login.
+     *
      * @param  list<string>  $tables  tables it must create
      * @param  bool  $foreign  from another server: also refuse statements that act outside this database
      * @param  bool  $rows  whether it may hold rows
@@ -37,7 +42,7 @@ final class Dump
                 throw new RuntimeException("The {$name} holds rows.");
             }
             // Rows cannot trip this: mysqldump writes line breaks in data as \n.
-            if ($foreign && preg_match('#\A\s*(?:/\*!\d+\s*)?(?:USE\s|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|SET\s+(?:@@)?GLOBAL\b(?!\.GTID_PURGED)|SET\s+PERSIST|GRANT\s|\\\\|source\s|system\s)#i', $line, $match)) {
+            if ($foreign && ! str_starts_with($line, self::GTID) && preg_match('#\A\s*(?:/\*!\d+\s*)?(?:USE\s|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|SET\s+(?:@@)?GLOBAL\b|SET\s+PERSIST|GRANT\s|\\\\|source\s|system\s)#i', $line, $match)) {
                 fclose($handle);
                 throw new RuntimeException("The {$name} contains a statement that reaches outside its own database: ".trim($match[0]));
             }
@@ -67,7 +72,7 @@ final class Dump
         $first = true;
         $skipping = false;
         while (($line = fgets($handle)) !== false) {
-            if ($skipping || str_starts_with($line, 'SET @@GLOBAL.GTID_PURGED')) {
+            if ($skipping || str_starts_with($line, self::GTID)) {
                 $skipping = ! str_ends_with(rtrim($line), ';');
             } elseif (! $first || ! preg_match(self::SANDBOX, $line)) {
                 self::write($out, $line);

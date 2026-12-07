@@ -69,7 +69,7 @@ It cannot block:
 
 - JavaScript in your browser: analytics tags, embedded forms, chat widgets. Clear
   their settings with `clear_options`, and do not submit an embedded form.
-- PHP's own `mail()`, direct sockets (a plugin with its own SMTP code), PHP streams
+- PHP's own `mail()`, direct sockets (a plugin with its own SMTP code, Redis, Elasticsearch, an outside database), PHP streams
   (`file_get_contents( 'https://...' )`), or cURL code that sets its own proxy
 - programs a plugin starts, if they ignore proxy variables
 - PHP files that run without loading `wp-config.php`
@@ -80,8 +80,8 @@ Files are in `~/.local/share/mox3-wp-sync/<database>/`, readable only by you. Th
 hold real customer data. The three newest backups stay; `--dump-only` files stay
 until you delete them.
 
-Any failure or Ctrl-C after the backup puts the old database back. After a power cut,
-or if that fails:
+Any failure or Ctrl-C after the backup puts the old database back. After a power cut
+or `kill -9` (which can also leave a `production-*` file to delete), or if that fails:
 
     wp --path=<site> db reset --yes && wp --path=<site> db import - < <backup file>
 

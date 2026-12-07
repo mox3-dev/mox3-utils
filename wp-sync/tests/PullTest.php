@@ -166,6 +166,7 @@ final class PullTest extends WpSyncTestCase
             'unsafe option pattern' => [fn ($h) => $h->localConfig(['clear_options' => ["x' OR 1"]]), 'not a plain name'],
             'ssh option as host' => [fn ($h) => $h->localConfig(['ssh' => '-oProxyCommand=id']), 'not a plain host'],
             'wrong production address' => [fn ($h) => $h->localConfig(['url' => 'https://other.invalid']), "but MOX3_SYNC says 'https://other.invalid'"],
+            'local address elsewhere' => [fn ($h) => $h->localConfig([], 'local', true, "define('WP_HOME', 'http://192.0.2.1');"), 'is not on this machine'],
             'same address' => [fn ($h) => $h->localConfig(['url' => $h->localUrl]), 'contains the production address'],
             'woocommerce tables locally' => [fn ($h) => $h->localSql($woo), 'The local site has WooCommerce'],
             'woocommerce active locally' => [fn ($h) => $h->localSql($active), 'The local site has WooCommerce'],
@@ -234,6 +235,17 @@ final class PullTest extends WpSyncTestCase
         $this->assertCount(3, $this->h->sshLog());
     }
 
+    /** A crashed pull can leave production's address in the local database. */
+    public function test_the_first_look_at_the_local_site_calls_nobody(): void
+    {
+        $this->h->localConfig([], 'local', false);
+        $this->h->muPlugin('wp_remote_get("http://127.0.0.1:'.$this->h->port.'/?mox3called=1"); add_action("init", function () { if (!wp_next_scheduled("x")) wp_schedule_single_event(time() - 60, "x"); }, 1); if (isset($_GET["doing_wp_cron"]) || isset($_GET["mox3called"])) { touch("'.$this->h->dir.'/flags/called"); exit; }');
+        $this->mark();
+        $this->assertFails($this->h->pull(), 'safety file is not active');
+        $this->assertFileDoesNotExist("{$this->h->dir}/flags/called");
+        $this->assertNull($this->option('_transient_doing_cron'));
+    }
+
     // Failure after the backup
 
     /** @return array<string, array{0: callable(Harness): void, 1: string}> */
@@ -245,6 +257,7 @@ final class PullTest extends WpSyncTestCase
             'changing addresses' => [fn ($h) => $h->muPlugin('if (get_option("kitten")) { fwrite(STDERR, "broken"); exit(3); }'), 'Changing addresses failed'],
             'verification' => [fn ($h) => $h->remoteSql("CREATE TABLE wp_nokey (line TEXT); INSERT INTO wp_nokey VALUES ('".Harness::REMOTE_URL."')"), 'left in: wp_nokey.line'],
             'safety gone' => [fn ($h) => $h->muPlugin('if (get_option("kitten")) { remove_all_filters("pre_http_request"); }'), 'safety file is not active (http)'],
+            'odd column name' => [fn ($h) => $h->remoteSql("CREATE TABLE wp_odd (id INT PRIMARY KEY, `a'; DROP DATABASE site_remote; --` TEXT)"), 'Unsupported column name'],
             'woocommerce slipped in' => [fn ($h) => $h->flag('dump-extra', "CREATE TABLE IF NOT EXISTS wp_woocommerce_x (id INT);\n"), 'has WooCommerce'],
         ];
     }
@@ -263,7 +276,7 @@ final class PullTest extends WpSyncTestCase
 
     public static function signals(): array
     {
-        return ['Ctrl-C' => [SIGINT], 'kill' => [SIGTERM], 'closed terminal' => [SIGHUP]];
+        return ['Ctrl-C' => [SIGINT], 'kill' => [SIGTERM], 'closed terminal' => [SIGHUP], 'Ctrl-backslash' => [SIGQUIT], 'exit without a catch' => [SIGUSR1]];
     }
 
     #[DataProvider('signals')]
@@ -271,28 +284,35 @@ final class PullTest extends WpSyncTestCase
     {
         // The server sleeps on after its client is gone: each case needs its own number.
         $seconds = 60 + $signal;
+        // SIGUSR1 stands in for a fatal error: it exits mid-pull, past every catch.
+        file_put_contents("{$this->h->dir}/exit.php", '<?php pcntl_signal(SIGUSR1, fn () => exit(9));');
         $this->h->flag('dump-extra', "SELECT SLEEP({$seconds});\n");
         $process = proc_open(
-            ['/usr/bin/expect', '-c', 'set timeout 120; spawn -noecho '."{$this->h->dir}/bin/wp --path={$this->h->localPath()}".' mox3 pull; set f [open "'.$this->h->dir.'/flags/pid" w]; puts $f [exp_pid]; close $f; expect "y/N\] "; send "y\r"; expect eof'],
+            ['/usr/bin/expect', '-c', 'set timeout 120; spawn -noecho '."{$this->h->dir}/bin/wp --path={$this->h->localPath()} --require={$this->h->dir}/exit.php".' mox3 pull; set f [open "'.$this->h->dir.'/flags/pid" w]; puts $f [exp_pid]; close $f; expect "y/N\] "; send "y\r"; expect eof'],
             [['file', '/dev/null', 'r'], $out = tmpfile(), $out], $pipes, "{$this->h->dir}/home", $this->h->env()
         );
         for ($i = 0; $i < 300 && ! $this->h->column('', "SELECT 1 FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP({$seconds}%'"); $i++) {
             usleep(100000);
         }
         $this->assertLessThan(300, $i, 'the import never started');
+        $this->h->flag('slow-mysql');
         $pid = (int) file_get_contents("{$this->h->dir}/flags/pid");
         $this->assertGreaterThan(1, $pid);
         posix_kill($pid, $signal);
-        // A second one, during the restore, changes nothing.
-        usleep(700000);
+        // A second one, during the restore, changes nothing, and no other pull gets in.
+        usleep(1500000);
+        $this->assertFalse(flock(fopen($this->h->stateDir().'/lock', 'c'), LOCK_EX | LOCK_NB), 'the restore still holds the lock');
         $this->assertGreaterThan(1, $pid);
-        posix_kill($pid, $signal);
+        if ($signal !== SIGUSR1) {
+            posix_kill($pid, $signal);
+        }
         $start = microtime(true);
         proc_close($process);
 
         rewind($out);
         $text = stream_get_contents($out);
-        $this->assertStringContainsString('was restored from its backup', $text);
+        $this->assertStringContainsString($signal === SIGUSR1 ? 'Restoring' : 'was restored from its backup', $text);
+        $this->assertSame([], $this->files('production*'));
         $this->assertLessThan(30, microtime(true) - $start);
         $this->assertUntouched();
     }

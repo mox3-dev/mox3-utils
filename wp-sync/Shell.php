@@ -16,6 +16,9 @@ final class Shell
 
     private bool $shielded = false;
 
+    /** @var ?resource */
+    private $running = null;
+
     public function __construct()
     {
         foreach (['pcntl_async_signals', 'pcntl_signal', 'pcntl_exec', 'posix_setsid', 'posix_kill', 'posix_isatty'] as $function) {
@@ -25,7 +28,7 @@ final class Shell
         }
 
         pcntl_async_signals(true);
-        foreach ([SIGINT, SIGTERM, SIGHUP] as $signal) {
+        foreach ([SIGINT, SIGTERM, SIGHUP, SIGQUIT] as $signal) {
             // No restart: Ctrl-C has to end a wait at the confirmation prompt.
             pcntl_signal($signal, function (): void {
                 $this->interrupted = true;
@@ -37,6 +40,17 @@ final class Shell
     public function shield(): void
     {
         $this->shielded = true;
+    }
+
+    /** Ends a program left behind by an exit in the middle of run(). */
+    public function stop(): void
+    {
+        while (is_resource($this->running) && ($status = proc_get_status($this->running))['running']) {
+            posix_kill(-$status['pid'], SIGKILL);
+            posix_kill($status['pid'], SIGKILL);
+            usleep(20000);
+        }
+        $this->running = null;
     }
 
     public function checkInterrupt(): void
@@ -71,6 +85,7 @@ final class Shell
             throw new RuntimeException('Could not start '.basename($argv[0]).'.');
         }
 
+        $this->running = $process;
         $stopAt = null;
         while (($status = proc_get_status($process))['running']) {
             if ($this->interrupted && ! $this->shielded) {
@@ -82,6 +97,7 @@ final class Shell
             }
             usleep(20000);
         }
+        $this->running = null;
         proc_close($process);
         $this->checkInterrupt();
 
