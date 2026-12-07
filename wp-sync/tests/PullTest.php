@@ -191,6 +191,7 @@ final class PullTest extends WpSyncTestCase
         $this->mark();
         try {
             $this->assertFails($this->h->pull(), $message);
+            $this->assertFails($this->h->wp(['mox3', 'pull', '--replace=site_local']), $message);
         } finally {
             if (is_file("{$this->h->dir}/data/auto.cnf.away")) {
                 rename("{$this->h->dir}/data/auto.cnf.away", "{$this->h->dir}/data/auto.cnf");
@@ -218,6 +219,96 @@ final class PullTest extends WpSyncTestCase
         $lock = fopen($this->h->stateDir().'/lock', 'c');
         flock($lock, LOCK_EX);
         $this->assertFails($this->h->pull(), 'Another pull');
+        $this->assertUntouched();
+    }
+
+    // --replace
+
+    public function test_naming_the_database_replaces_it_without_a_terminal(): void
+    {
+        $result = $this->h->wp(['mox3', 'pull', '--replace=site_local']);
+        $this->assertWorks($result);
+        $this->assertSame('Production title', $this->option('blogname'));
+        $this->assertSame($this->h->localUrl, $this->option('home'));
+        foreach (['From:     '.Harness::REMOTE_URL, 'To:       '.$this->h->localUrl, 'Database: site_local on', 'Backup:   '] as $line) {
+            $this->assertStringContainsString($line, $result['out']);
+        }
+        $this->assertStringNotContainsString('[y/N]', $result['out']);
+
+        [$backup] = $this->files('backup-*.sql');
+        $wp = ["{$this->h->dir}/bin/wp", "--path={$this->h->localPath()}"];
+        $this->assertWorks($this->h->spawn([...$wp, 'db', 'reset', '--yes']));
+        $this->assertWorks($this->h->spawn([...$wp, 'db', 'import', '-'], [], $backup));
+        $this->assertUntouched();
+    }
+
+    /** @return array<string, array{0: list<string>, 1: string}> */
+    public static function badReplacements(): array
+    {
+        return [
+            'another database' => [['--replace=site_remote'], "this site's database is 'site_local'"],
+            'other case' => [['--replace=SITE_LOCAL'], "this site's database is 'site_local'"],
+            'longer' => [['--replace=site_local '], "this site's database is 'site_local'"],
+            'a truthy word' => [['--replace=1'], "this site's database is 'site_local'"],
+            'empty' => [['--replace='], 'needs the name'],
+            'valueless' => [['--replace'], 'replace'],
+            'negated' => [['--no-replace'], 'replace'],
+            'twice' => [['--replace=site_remote', '--replace=site_local'], 'once'],
+            'with dump-only' => [['--replace=site_local', '--dump-only'], 'cannot be combined'],
+        ];
+    }
+
+    /** @param list<string> $args */
+    #[DataProvider('badReplacements')]
+    public function test_any_other_replace_changes_nothing_and_connects_to_nothing(array $args, string $message): void
+    {
+        foreach ([$this->h->wp(['mox3', 'pull', ...$args]), $this->h->pull($args)] as $result) {
+            $this->assertFails($result, $message);
+        }
+        $this->assertSame([], $this->h->sshLog());
+        $this->assertUntouched();
+        $this->assertSame([], $this->files('*.sql'));
+    }
+
+    /** @return array<string, array{0: string, 1: list<string>}> */
+    public static function standingReplacements(): array
+    {
+        return [
+            'user config' => ['wp-cli.yml', []],
+            'project config' => ['home/wp-cli.yml', []],
+            'alias' => ['wp-cli.yml', ['@mine']],
+        ];
+    }
+
+    /** @param list<string> $before */
+    #[DataProvider('standingReplacements')]
+    public function test_wp_cli_config_cannot_make_replace_permanent(string $file, array $before): void
+    {
+        $file = "{$this->h->dir}/{$file}";
+        $old = is_file($file) ? file_get_contents($file) : null;
+        $yaml = $before ? "'@mine':\n  path: {$this->h->localPath()}\n  mox3 pull:\n    replace: site_local\n  replace: site_local\n" : "mox3 pull:\n  replace: site_local\n";
+        file_put_contents($file, $old.$yaml);
+        try {
+            $path = $before ?: ["--path={$this->h->localPath()}"];
+            $plain = $this->h->spawn(["{$this->h->dir}/bin/wp", ...$path, 'mox3', 'pull']);
+            // The question cannot be answered either: --prompt reads options from stdin.
+            $stdin = "{$this->h->dir}/flags/stdin";
+            file_put_contents($stdin, "\nsite_local\n");
+            $prompt = $this->h->spawn(["{$this->h->dir}/bin/wp", ...$path, 'mox3', 'pull', '--prompt=replace'], [], $stdin);
+        } finally {
+            $old === null ? unlink($file) : file_put_contents($file, $old);
+        }
+        // wp-cli does hand the config value to the command; an alias value it drops.
+        $this->assertFails($plain, $before ? 'confirmed at a terminal' : 'only on the command line');
+        $this->assertNotSame(0, $prompt['code'], $prompt['out']);
+        $this->assertUntouched();
+        $this->assertSame([], $this->files('backup*'));
+    }
+
+    public function test_the_no_terminal_error_names_the_option(): void
+    {
+        $this->assertFails($this->h->wp(['mox3', 'pull']), '--replace=site_local');
+        $this->assertStringContainsString("owner's yes", $this->h->wp(['mox3', 'pull'])['err']);
         $this->assertUntouched();
     }
 
@@ -267,11 +358,22 @@ final class PullTest extends WpSyncTestCase
     #[DataProvider('failures')]
     public function test_a_failure_restores_the_local_database(callable $arrange, string $message): void
     {
+        $this->failAndRestore($arrange, $message, fn () => $this->h->pull());
+    }
+
+    #[DataProvider('failures')]
+    public function test_a_failure_with_replace_restores_it_too(callable $arrange, string $message): void
+    {
+        $this->failAndRestore($arrange, $message, fn () => $this->h->wp(['mox3', 'pull', '--replace=site_local']));
+    }
+
+    private function failAndRestore(callable $arrange, string $message, callable $run): void
+    {
         $arrange($this->h);
         $this->mark();
-        $result = $this->h->pull();
+        $result = $run();
         $this->assertFails($result, $message);
-        $this->assertStringContainsString('was restored from its backup', $result['out']);
+        $this->assertStringContainsString('was restored from its backup', $result['out'].$result['err']);
         $this->assertUntouched();
         $this->assertCount(1, $this->files('*.sql'), 'the backup stays');
     }

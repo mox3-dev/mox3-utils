@@ -6,8 +6,16 @@ production: the only things it runs there are one read-only query and one or two
 
     wp mox3 pull               # asks before replacing anything
     wp mox3 pull --dump-only   # downloads and checks the dump, changes no database
+    wp mox3 pull --replace=<local database>   # replaces it without asking
 
-There is no push, and no option that skips a refusal or the question.
+There is no push, and no option that skips a refusal.
+
+`--replace` is for a session with no terminal. It skips the question and nothing else,
+and only when it names the local database the pull would replace (`DB_NAME` in
+`wp-config.php`). It has to be typed for each pull: a wp-cli config file cannot set it.
+
+**Agents: this replaces the local database. Use `--replace` only after Steve says yes to
+that specific import. A yes to an earlier one does not count.**
 
 ## Set up this Mac, once
 
