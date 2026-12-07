@@ -11,6 +11,23 @@ final class ShellCommands
         return $hostA === $hostB && $portA === $portB;
     }
 
+    /**
+     * The endpoint as command-line options, for commands that erase. The client
+     * reads ~/.my.cnf after our option file, so a host there would win over the
+     * checked one; the command line wins over both. No port for localhost: that
+     * is a socket, and some clients switch to TCP when given a port.
+     *
+     * @return list<string>
+     */
+    public static function endpointArgs(string $host, int $port): array
+    {
+        if ($host === '' || strtolower($host) === 'localhost') {
+            return ['--host=localhost'];
+        }
+
+        return ["--host={$host}", "--port={$port}"];
+    }
+
     public static function tunnelArgs(string $sshTarget, string $tunnelRemote, int $localPort): array
     {
         [$remoteHost, $remotePort] = array_pad(explode(':', $tunnelRemote, 2), 2, '3306');
@@ -144,16 +161,14 @@ final class ShellCommands
     }
 
     /**
-     * Dump a remote DB by running mysqldump over SSH. The remote reads its
-     * credentials from a temp 0600 option file we ship as base64 over the SSH
-     * stdin (a quoted heredoc bound to ssh, before the gzip pipe) — so no
-     * password ever reaches any argv, the base64 payload cannot collide with
-     * the heredoc terminator, and the database name now travels as base64 and
-     * is decoded into a remote shell variable (quoted "$DB"), never embedded
-     * as literal text. ssh's stdout is piped to gzip into the local dump file.
-     * The database name also travels as base64 and is decoded into a remote
-     * shell variable, so untrusted bytes (e.g. a newline matching the heredoc
-     * terminator) are never embedded as literal text in the local heredoc body.
+     * Dump a remote DB by running mysqldump over SSH. The remote script, which
+     * carries the credentials (base64) for a temp 0600 option file, is the
+     * command's stdin: nothing secret is in any argv, local or remote. The
+     * database name travels as base64 too and is only used as a quoted variable.
+     * ssh's stdout is piped to gzip into the local dump file.
+     *
+     * The remote bash reads the script from the same stdin, so the client gets
+     * </dev/null: otherwise it could swallow the lines after it.
      */
     public static function sshDumpCommand(
         string $sshTarget,
@@ -163,7 +178,7 @@ final class ShellCommands
         string $password,
         string $dumpFile,
         array $ignoreTables = []
-    ): string {
+    ): StdinCommand {
         $lines = self::remoteCnfSetupLines($username, $password);
         $lines[] = self::remoteDecodeVar('DB', $database);
 
@@ -171,20 +186,18 @@ final class ShellCommands
             $lines[] = self::remoteDecodeVar('IGN_RAW', implode("\n", $ignoreTables));
             $lines[] = 'IGNARGS=()';
             $lines[] = 'while IFS= read -r t; do [ -n "$t" ] && IGNARGS+=(--ignore-table="$DB.$t"); done <<< "$IGN_RAW"';
-            $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' "${IGNARGS[@]}" -- "$DB"';
+            $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' "${IGNARGS[@]}" -- "$DB" </dev/null';
         } else {
-            $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' -- "$DB"';
+            $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' -- "$DB" </dev/null';
         }
 
         $lines[] = 'rc=$?';
         $lines[] = 'rm -f "$CNF"';
         $lines[] = 'exit $rc';
 
-        return sprintf(
-            "ssh -o StrictHostKeyChecking=no %s bash -s <<'MOXDUMP' | gzip > %s\n%s\nMOXDUMP",
-            escapeshellarg($sshTarget),
-            escapeshellarg($dumpFile),
-            implode("\n", $lines)
+        return new StdinCommand(
+            sprintf('%s | gzip > %s', self::sshBash($sshTarget), escapeshellarg($dumpFile)),
+            implode("\n", $lines)."\n"
         );
     }
 
@@ -192,7 +205,7 @@ final class ShellCommands
      * Append pass over SSH: dump one table through a --where filter and APPEND it
      * to the existing gzip. The WHERE clause and table name ship as base64 shell
      * variables (like the DB name) so untrusted bytes never sit literally in the
-     * heredoc body, and credentials stay in the remote option file.
+     * script, and credentials stay in the remote option file.
      */
     public static function sshAppendCommand(
         string $sshTarget,
@@ -203,21 +216,19 @@ final class ShellCommands
         string $password,
         string $where,
         string $dumpFile
-    ): string {
+    ): StdinCommand {
         $lines = self::remoteCnfSetupLines($username, $password);
         $lines[] = self::remoteDecodeVar('DB', $database);
         $lines[] = self::remoteDecodeVar('TBL', $table);
         $lines[] = self::remoteDecodeVar('WHERE', $where);
-        $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' --where="$WHERE" -- "$DB" "$TBL"';
+        $lines[] = 'mysqldump --defaults-extra-file="$CNF" '.$options.' --where="$WHERE" -- "$DB" "$TBL" </dev/null';
         $lines[] = 'rc=$?';
         $lines[] = 'rm -f "$CNF"';
         $lines[] = 'exit $rc';
 
-        return sprintf(
-            "ssh -o StrictHostKeyChecking=no %s bash -s <<'MOXDUMP' | gzip >> %s\n%s\nMOXDUMP",
-            escapeshellarg($sshTarget),
-            escapeshellarg($dumpFile),
-            implode("\n", $lines)
+        return new StdinCommand(
+            sprintf('%s | gzip >> %s', self::sshBash($sshTarget), escapeshellarg($dumpFile)),
+            implode("\n", $lines)."\n"
         );
     }
 
@@ -233,24 +244,25 @@ final class ShellCommands
         string $username,
         string $password,
         string $sql
-    ): string {
+    ): StdinCommand {
         $lines = self::remoteCnfSetupLines($username, $password);
         $lines[] = self::remoteDecodeVar('SQL', $sql);
-        $lines[] = 'mysql --defaults-extra-file="$CNF" -N -e "$SQL"';
+        $lines[] = 'mysql --defaults-extra-file="$CNF" -N -e "$SQL" </dev/null';
         $lines[] = 'rc=$?';
         $lines[] = 'rm -f "$CNF"';
         $lines[] = 'exit $rc';
 
-        return sprintf(
-            "ssh -o StrictHostKeyChecking=no %s bash -s <<'MOXQUERY'\n%s\nMOXQUERY",
-            escapeshellarg($sshTarget),
-            implode("\n", $lines)
-        );
+        return new StdinCommand(self::sshBash($sshTarget), implode("\n", $lines)."\n");
+    }
+
+    private static function sshBash(string $sshTarget): string
+    {
+        return 'ssh -o StrictHostKeyChecking=no '.escapeshellarg($sshTarget).' bash -s';
     }
 
     /**
      * The remote preamble that materializes a 0600 [client] option file from a
-     * base64 blob shipped over the heredoc — so the password never reaches argv.
+     * base64 blob in the script — so the password never reaches argv.
      *
      * @return list<string>
      */
@@ -310,7 +322,7 @@ final class ShellCommands
         return 'LC_ALL=C awk \'{ if ($0 ~ /^[[:space:]]*CONSTRAINT `[^`]+` FOREIGN KEY/) next; if (h) { if ($0 ~ /^\)/ && p ~ /,[[:space:]]*$/) sub(/,[[:space:]]*$/, "", p); print p } p=$0; h=1 } END { if (h) print p }\'';
     }
 
-    public static function importCommand(string $mysqlBin, string $cnf, string $database, string $dumpFile, bool $stripForeignKeys = false): string
+    public static function importCommand(string $mysqlBin, string $cnf, string $database, string $dumpFile, bool $stripForeignKeys = false, string $endpointOptions = ''): string
     {
         $preamble = "SET SESSION innodb_strict_mode=0; SET FOREIGN_KEY_CHECKS=0; SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';";
         $postamble = 'SET FOREIGN_KEY_CHECKS=1;';
@@ -321,13 +333,14 @@ final class ShellCommands
         }
 
         return sprintf(
-            '( echo %s; gunzip < %s; echo %s ) | %s | %s --defaults-extra-file=%s --max_allowed_packet=512M --net_buffer_length=16384 %s',
+            '( echo %s; gunzip < %s; echo %s ) | %s | %s --defaults-extra-file=%s%s --max_allowed_packet=512M --net_buffer_length=16384 %s',
             escapeshellarg($preamble),
             escapeshellarg($dumpFile),
             escapeshellarg($postamble),
             $filters,
             escapeshellarg($mysqlBin),
             escapeshellarg($cnf),
+            $endpointOptions === '' ? '' : ' '.$endpointOptions,
             escapeshellarg($database)
         );
     }

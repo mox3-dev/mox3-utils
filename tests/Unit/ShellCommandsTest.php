@@ -24,6 +24,17 @@ class ShellCommandsTest extends TestCase
         $this->assertContains('bastion@ec2', $args);
     }
 
+    public function test_endpoint_args_pin_the_checked_host(): void
+    {
+        $this->assertSame(['--host=127.0.0.1', '--port=3307'], ShellCommands::endpointArgs('127.0.0.1', 3307));
+        $this->assertSame(['--host=localhost'], ShellCommands::endpointArgs('localhost', 3306));
+        $this->assertSame(['--host=localhost'], ShellCommands::endpointArgs('', 3306));
+        $this->assertStringContainsString(
+            "--defaults-extra-file='/tmp/cnf' --host=x --max_allowed_packet",
+            ShellCommands::importCommand('mysql', '/tmp/cnf', 'app', '/tmp/o.gz', false, '--host=x')
+        );
+    }
+
     public function test_tunnel_args_default_remote_port_to_3306(): void
     {
         $args = ShellCommands::tunnelArgs('bastion@ec2', 'db.internal', 13306);
@@ -148,15 +159,16 @@ class ShellCommandsTest extends TestCase
             'forge@host', 'app', '--single-transaction', 'root', 's3cr3t"pw', '/tmp/out.sql.gz'
         );
 
-        // Heredoc binds to ssh (before the gzip pipe) so the remote actually runs.
-        $this->assertMatchesRegularExpression("/ssh .* bash -s <<'MOXDUMP' \\| gzip > /s", $cmd);
+        // argv holds only the ssh call and the gzip pipe; the script is stdin.
+        $this->assertSame("ssh -o StrictHostKeyChecking=no 'forge@host' bash -s | gzip > '/tmp/out.sql.gz'", $cmd->command);
+        $cmd = $cmd->stdin;
         // Password never appears in plaintext — it travels inside the base64 blob.
         $this->assertStringNotContainsString('s3cr3t"pw', $cmd);
         $expectedConfig = "[client]\nuser=\"root\"\npassword=\"s3cr3t\\\"pw\"\n";
         $this->assertStringContainsString(base64_encode($expectedConfig), $cmd);
         // Database is shipped as base64 and used as a quoted, decoded var — never literal text.
         $this->assertStringContainsString(base64_encode('app'), $cmd);
-        $this->assertStringContainsString('mysqldump --defaults-extra-file="$CNF" --single-transaction -- "$DB"', $cmd);
+        $this->assertStringContainsString('mysqldump --defaults-extra-file="$CNF" --single-transaction -- "$DB" </dev/null', $cmd);
         // No -p password flag anywhere.
         $this->assertStringNotContainsString(' -p', $cmd);
     }
@@ -165,8 +177,8 @@ class ShellCommandsTest extends TestCase
     {
         $without = ShellCommands::sshDumpCommand('forge@host', 'app', '--single-transaction', 'root', 'pw', '/tmp/out.sql.gz');
         $withEmpty = ShellCommands::sshDumpCommand('forge@host', 'app', '--single-transaction', 'root', 'pw', '/tmp/out.sql.gz', []);
-        $this->assertSame($without, $withEmpty);
-        $this->assertStringNotContainsString('ignore-table', $without);
+        $this->assertEquals($without, $withEmpty);
+        $this->assertStringNotContainsString('ignore-table', $without->stdin);
     }
 
     public function test_ssh_dump_command_ships_ignore_tables_as_base64_never_literal(): void
@@ -175,14 +187,13 @@ class ShellCommandsTest extends TestCase
             'forge@host', 'app', '--single-transaction', 'root', 'pw', '/tmp/out.sql.gz',
             ['logs_api_v3', 'log']
         );
-        // Table names travel only inside the base64 blob, never as literal heredoc bytes.
+        $this->assertStringEndsWith("bash -s | gzip > '/tmp/out.sql.gz'", $cmd->command);
+        $cmd = $cmd->stdin;
+        // Table names travel only inside the base64 blob, never as literal script bytes.
         $this->assertStringContainsString(base64_encode("logs_api_v3\nlog"), $cmd);
         $this->assertStringNotContainsString('logs_api_v3', str_replace(base64_encode("logs_api_v3\nlog"), '', $cmd));
-        // The remote builds --ignore-table args and still dumps to the same gzip file.
+        // The remote builds --ignore-table args.
         $this->assertStringContainsString('--ignore-table="$DB.$t"', $cmd);
-        $this->assertMatchesRegularExpression("/<<'MOXDUMP' \\| gzip > /s", $cmd);
-        // Heredoc delimiter appears exactly twice (opener + terminator) — nothing injected.
-        $this->assertSame(2, substr_count($cmd, 'MOXDUMP'));
     }
 
     public function test_ssh_append_command_filters_with_where_and_appends(): void
@@ -192,13 +203,14 @@ class ShellCommandsTest extends TestCase
             '`timestamp` >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)', '/tmp/out.sql.gz'
         );
         // Appends to the existing gzip, over ssh.
-        $this->assertMatchesRegularExpression("/<<'MOXDUMP' \\| gzip >> /s", $cmd);
+        $this->assertSame("ssh -o StrictHostKeyChecking=no 'forge@host' bash -s | gzip >> '/tmp/out.sql.gz'", $cmd->command);
+        $cmd = $cmd->stdin;
         // Password, where clause, and table name all ship as base64 — never plaintext.
         $this->assertStringNotContainsString('s3cr3t"pw', $cmd);
         $this->assertStringNotContainsString('DATE_SUB(CURDATE(), INTERVAL 30 DAY)', $cmd);
         $this->assertStringContainsString(base64_encode('`timestamp` >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)'), $cmd);
         $this->assertStringContainsString(base64_encode('logs_api_v3'), $cmd);
-        $this->assertStringContainsString('mysqldump --defaults-extra-file="$CNF" --single-transaction --where="$WHERE" -- "$DB" "$TBL"', $cmd);
+        $this->assertStringContainsString('mysqldump --defaults-extra-file="$CNF" --single-transaction --where="$WHERE" -- "$DB" "$TBL" </dev/null', $cmd);
     }
 
     public function test_ssh_query_command_runs_mysql_with_base64_sql_and_no_plaintext_creds(): void
@@ -206,28 +218,29 @@ class ShellCommandsTest extends TestCase
         $sql = "SELECT table_name FROM information_schema.tables WHERE table_schema='app'";
         $cmd = ShellCommands::sshQueryCommand('forge@host', 'root', 's3cr3t"pw', $sql);
 
+        // No gzip: the rows come back on stdout.
+        $this->assertSame("ssh -o StrictHostKeyChecking=no 'forge@host' bash -s", $cmd->command);
+        $cmd = $cmd->stdin;
         // Runs a batch (-N) query; SQL travels as base64, decoded into a shell var.
-        $this->assertStringContainsString('mysql --defaults-extra-file="$CNF" -N -e "$SQL"', $cmd);
+        $this->assertStringContainsString('mysql --defaults-extra-file="$CNF" -N -e "$SQL" </dev/null', $cmd);
         $this->assertStringContainsString(base64_encode($sql), $cmd);
         $this->assertStringNotContainsString('information_schema.tables', str_replace(base64_encode($sql), '', $cmd));
         // Credentials ship inside the option file, never on argv.
         $this->assertStringNotContainsString('s3cr3t"pw', $cmd);
         $this->assertStringNotContainsString(' -p', $cmd);
-        // No gzip — the rows come back on stdout.
-        $this->assertStringNotContainsString('gzip', $cmd);
     }
 
     public function test_ssh_dump_command_neutralizes_newline_injection_in_database_name(): void
     {
-        $malicious = "x\nMOXDUMP\necho INJECTED\n";
+        $malicious = "x\necho INJECTED\n";
         $cmd = ShellCommands::sshDumpCommand('h', $malicious, '--quick', 'u', 'p', '/tmp/o.gz');
 
-        // The malicious text is never present as literal heredoc-body content...
+        $this->assertStringNotContainsString('INJECTED', $cmd->command);
+        $cmd = $cmd->stdin;
+        // The malicious text is never present as a literal script line...
         $this->assertStringNotContainsString('echo INJECTED', $cmd);
         // ...only its base64 form is.
         $this->assertStringContainsString(base64_encode($malicious), $cmd);
-        // Exactly the opener + terminator occurrences of the delimiter, nothing injected.
-        $this->assertSame(2, substr_count($cmd, 'MOXDUMP'));
     }
 
     public function test_reset_database_sql_escapes_backticks_in_name(): void
