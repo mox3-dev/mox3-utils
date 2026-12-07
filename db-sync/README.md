@@ -211,12 +211,18 @@ one table in full.
 - The default import only erases a local database: the default connection must use
   `direct` access and a loopback or socket host, or a host listed in
   `mox3-utils.local_hosts`. `--force` does not override this.
+- The default import also refuses, before the dump and again before the drop, when a
+  tunnel or proxy (ssh, cloud-sql-proxy, kubectl and the like) is listening on the
+  target's port. Close it, or use another port for local MySQL. Docker, OrbStack, Lima
+  and Colima ports are fine. A `local_hosts` name is checked when it leads to this
+  machine. It also asks the source and each production connection that is remote
+  whether the target is their server, and refuses if so, whatever the database names.
 - `--push-remote` is off unless the target connection is listed in
   `mox3-utils.push_remote_targets`. It also requires `--force`, and everything in
   "What `--push-remote` refuses" below.
 - It refuses to overwrite a database it is dumping. All `--databases` pairs are
   checked before the first one runs. When a target has the same database name as a
-  source, it also asks both servers, before any dump, whether they are the same one
+  source, a local source is asked too, like the remote ones above: it asks both servers, before any dump, whether they are the same one
   (a named lock held on the target and looked up from the source). If they cannot
   answer, a local import continues with a warning. A push has stricter checks.
 - It refuses a tunnel whose `TUNNEL_LOCAL_PORT` is also the other connection's local

@@ -65,6 +65,12 @@ final class SshShim
             exit "${SHIM_QUERY_EXIT:-0}"
             SH);
 
+        // Nothing listens, unless a test says what (after the dump: lsof-late.out).
+        $this->script('lsof', <<<'SH'
+            cat "$SHIM_DIR/lsof.out" 2>/dev/null
+            if [ -f "$SHIM_DIR/mysqldump.log" ]; then cat "$SHIM_DIR/lsof-late.out" 2>/dev/null; fi
+            SH);
+
         $this->env('SHIM_DIR', $this->dir);
         // A ~/.my.cnf could point a real client at a real server.
         $this->env('HOME', $this->dir);
