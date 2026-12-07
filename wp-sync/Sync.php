@@ -16,6 +16,9 @@ final class Sync
     /** Set while the local database may be half replaced: the backup to go back to. */
     private ?string $restoreFrom = null;
 
+    /** This run's finished backup, until the pull succeeds. */
+    private ?string $backup = null;
+
     /** @var ?resource held until the process ends, so through a restore too */
     private $lock = null;
 
@@ -79,8 +82,10 @@ final class Sync
             if ($this->restoreFrom !== null) {
                 $this->say('Failed: '.$e->getMessage());
                 $this->restore();
+                $this->prune();
                 throw new RuntimeException($e->getMessage().' The local database was restored from its backup.', 0, $e);
             }
+            $this->prune();
             throw $e;
         } finally {
             $this->tidy();
@@ -91,6 +96,25 @@ final class Sync
     {
         foreach ($this->temporary as $file) {
             is_file($file) && unlink($file);
+        }
+    }
+
+    /**
+     * After a failure that left the local database whole: keeps this run's backup and
+     * the two newest others. A backup marked as needed is never deleted or counted.
+     */
+    private function prune(): void
+    {
+        if ($this->backup === null) {
+            return;
+        }
+        $others = array_filter(
+            glob("{$this->dir}/backup-*.sql") ?: [],
+            fn (string $file): bool => $file !== $this->backup && ! file_exists("{$file}.needed")
+        );
+        sort($others);
+        foreach (array_slice($others, 0, -2) as $old) {
+            @unlink($old) || $this->say("Could not delete {$old}");
         }
     }
 
@@ -136,6 +160,7 @@ final class Sync
             "To:       {$local['home']}",
             "Database: {$local['db_name']} on {$local['db_host']} (everything in it is replaced)",
             "Backup:   {$backup}",
+            '          Kept only until the import succeeds, then deleted: there is no undo.',
         ], $local['db_name'], $replace);
 
         // 5. Back up.
@@ -149,6 +174,8 @@ final class Sync
             }
         }
         $this->shell->checkInterrupt();
+        // A file, so that it outlasts this process. See prune().
+        self::flush("{$backup}.needed");
         $this->restoreFrom = $backup;
         $this->say('Replacing the local database...');
         $this->replaceWith($dump);
@@ -169,13 +196,15 @@ final class Sync
         $this->shell->checkInterrupt();
         $this->restoreFrom = null;
 
-        // 10. Tidy.
-        $backups = glob("{$this->dir}/backup-*.sql") ?: [];
-        sort($backups);
-        foreach (array_slice($backups, 0, -3) as $old) {
-            unlink($old) || $this->say("Could not delete {$old}");
+        // 10. Delete the backup: nothing can need it any more.
+        $this->backup = null;
+        $this->say("The local database is now a copy of {$home}.");
+        if (@unlink($backup)) {
+            $this->say('The backup of the previous one was deleted.');
+        } else {
+            $this->say("Warning: could not delete the backup {$backup}. It is not needed any more: delete it by hand.");
         }
-        $this->say("The local database is now a copy of {$home}. Previous one: {$backup}");
+        @unlink("{$backup}.needed");
     }
 
     /** @return array<string, mixed> what the local site says about itself, all of it acceptable */
@@ -396,7 +425,21 @@ final class Sync
         // back into the server it came from.
         $this->wpOrFail(['db', 'export', '-', '--single-transaction', '--routines', '--events', '--hex-blob', '--set-gtid-purged=OFF'], 'The local backup', null, "{$file}.partial");
         Dump::check("{$file}.partial", 'local backup', array_map(static fn (string $name): string => $prefix.$name, self::CORE), false);
-        rename("{$file}.partial", $file);
+        self::flush("{$file}.partial");
+        if (file_exists($file) || ! rename("{$file}.partial", $file)) {
+            throw new RuntimeException("Could not save the backup {$file}. Nothing was replaced.");
+        }
+        $this->backup = $file;
+    }
+
+    /** Creates the file if need be, and has it really on disk before the database is replaced. */
+    private static function flush(string $file): void
+    {
+        $handle = fopen($file, 'c');
+        if (! $handle || ! fsync($handle)) {
+            throw new RuntimeException("Could not write {$file}. Nothing was replaced.");
+        }
+        fclose($handle);
     }
 
     private function replaceWith(string $file): void
@@ -417,6 +460,7 @@ final class Sync
 
         try {
             $this->replaceWith($backup);
+            @unlink("{$backup}.needed");
         } catch (Throwable $e) {
             $wp = 'wp --path='.escapeshellarg($this->root);
             throw new RuntimeException("THE RESTORE FAILED: {$e->getMessage()}\nThe local database is incomplete. Its backup is {$backup}\nTo restore it, run:\n  {$wp} db reset --yes && {$wp} db import - < ".escapeshellarg($backup), 0, $e);
