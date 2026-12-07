@@ -87,6 +87,11 @@ final class LocalGuard
     {
         $h = strtolower(trim($host));
 
+        // libpq reads a comma as a list of hosts to try in turn.
+        if (str_contains($h, ',')) {
+            return false;
+        }
+
         if ($h === '' || $h[0] === '/' || $h === 'localhost') {
             return true;
         }

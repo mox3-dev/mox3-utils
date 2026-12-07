@@ -208,4 +208,11 @@ class LocalGuardTest extends TestCase
         $this->assertCount(1, $problems);
         $this->assertStringContainsString('same cluster', $problems[0]);
     }
+
+    public function test_a_socket_path_followed_by_another_host_is_not_local(): void
+    {
+        $target = new AccessSettings('direct', '/tmp,db.example.com', 5432, 'u', 'p', 'app', driver: 'pgsql');
+
+        $this->assertNotSame([], LocalGuard::configProblems('local', $target, [], 'postgres'));
+    }
 }
