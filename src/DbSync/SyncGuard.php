@@ -91,10 +91,10 @@ final class SyncGuard
         return null;
     }
 
-    /** A push target may not be on this server at all, whatever the database names. */
-    public static function pushServerRefusal(AccessSettings $target, string $connection, AccessSettings $protected): ?string
+    /** A push target may not be on this server at all, whatever the database names. $anyPort: the other is not MySQL, so only hosts compare. */
+    public static function pushServerRefusal(AccessSettings $target, string $connection, AccessSettings $protected, bool $anyPort = false): ?string
     {
-        if (self::sameServer($target, $protected) || self::shareLocalPort($target, $protected)) {
+        if (self::sameServer($target, $protected, $anyPort) || self::shareLocalPort($target, $protected)) {
             return "Refusing to push: the target is on the same server as '{$connection}', or uses the same local port. Nothing on that server may be a push target.";
         }
 
@@ -150,11 +150,11 @@ final class SyncGuard
             && self::isLoopbackOrSocket($b->effectiveHost());
     }
 
-    private static function sameServer(AccessSettings $a, AccessSettings $b): bool
+    private static function sameServer(AccessSettings $a, AccessSettings $b, bool $anyPort = false): bool
     {
         foreach (self::places($a) as [$hostA, $portA]) {
             foreach (self::places($b) as [$hostB, $portB]) {
-                if ($hostA === $hostB && ($portA === $portB || $portA === null || $portB === null)) {
+                if ($hostA === $hostB && ($anyPort || $portA === $portB || $portA === null || $portB === null)) {
                     return true;
                 }
             }

@@ -120,7 +120,7 @@ class SyncProductionPushTest extends TestCase
             ['read' => ['host' => ['a.invalid', 'staging.invalid']], 'write' => ['host' => 'b.invalid']],
             ['write' => [['host' => 'staging.invalid']]],
             ['driver' => 'mariadb', 'host' => 'staging.invalid'],
-            ['driver' => 'pgsql', 'host' => 'staging.invalid'],
+            ['driver' => 'pgsql', 'host' => 'staging.invalid', 'port' => 5432],
         ] as $config) {
             $this->connection('production', $config);
             $this->assertRefused("'production'", ['--source-connection' => 'other'], true);

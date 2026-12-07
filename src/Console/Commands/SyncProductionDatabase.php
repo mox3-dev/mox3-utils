@@ -100,8 +100,8 @@ class SyncProductionDatabase extends Command
 
         // Every job is checked before the first one runs.
         $refusal = $target === null ? null : SyncGuard::overwriteRefusal($source, $target, $pairs);
-        foreach ($protected as [$name, $server]) {
-            $refusal ??= SyncGuard::pushServerRefusal($target, $name, $server);
+        foreach ($protected as [$name, $server, $mysql]) {
+            $refusal ??= SyncGuard::pushServerRefusal($target, $name, $server, ! $mysql);
         }
         if ($refusal !== null) {
             $this->error($refusal);

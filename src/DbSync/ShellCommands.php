@@ -63,7 +63,7 @@ final class ShellCommands
     public static function pushResetSql(string $database, bool $empty): string
     {
         $proof = $empty
-            ? 'SELECT 1 FROM DUAL WHERE EXP(9999 * ('.self::contentsSql($database).' > 0)) < 0'
+            ? 'SELECT 1 FROM DUAL WHERE IF('.self::contentsSql($database).' > 0, (SELECT 1 UNION ALL SELECT 2), 0)'
             : self::markerProofSql($database);
 
         return $proof.'; '.self::resetDatabaseSql($database).' '.self::createMarkerSql($database);
