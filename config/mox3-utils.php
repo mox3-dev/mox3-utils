@@ -65,11 +65,25 @@ return [
     |--------------------------------------------------------------------------
     |
     | Connection names allowed as --target-connection with --push-remote. Empty
-    | turns --push-remote off. Never list production.
+    | turns --push-remote off. Never list production. The target database must
+    | also be empty or hold the mox3_sync_target table (see db-sync/README.md).
     |
     */
 
     'push_remote_targets' => [],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Production connections
+    |--------------------------------------------------------------------------
+    |
+    | --push-remote never erases anything on these connections' servers. List
+    | every connection that reaches production under any name. 'production' and
+    | 'prod' are always included.
+    |
+    */
+
+    'production_connections' => ['production'],
 
     /*
     |--------------------------------------------------------------------------
