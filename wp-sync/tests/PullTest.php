@@ -423,11 +423,15 @@ final class PullTest extends WpSyncTestCase
         $this->olderBackups(['20200101', '20200102', '20200103', '20200104', '20990101']);
         // What a failed restore or a power cut leaves.
         touch($this->h->stateDir().'/backup-20200101-000000.sql.needed');
+        file_put_contents($this->h->stateDir().'/backup-20990102-000000.sql', 'x');
+        touch($this->h->stateDir().'/backup-20990102-000000.sql.needed');
         $this->h->flag('dump-extra', "THIS IS NOT SQL;\n");
         $this->assertFails($this->h->pull(), 'was restored from its backup');
 
         $names = array_map(fn (string $file): string => substr(basename($file), 7, 8), $this->files('backup-*.sql'));
-        $this->assertSame(['20200101', '20200104', gmdate('Y').substr($names[2] ?? '', 4), '20990101'], $names);
+        $today = array_splice($names, 2, 1);
+        $this->assertSame(['20200101', '20200104', '20990101', '20990102'], $names);
+        $this->assertMatchesRegularExpression('/\A20[2-8]\d{5}\z/', $today[0], "this run's own");
     }
 
     public static function signals(): array

@@ -174,10 +174,8 @@ final class Sync
             }
         }
         $this->shell->checkInterrupt();
-        // On disk, so that it also outlasts a power cut. See prune().
-        if (! touch("{$backup}.needed")) {
-            throw new RuntimeException("Could not write to {$this->dir}. Nothing was replaced.");
-        }
+        // A file, so that it outlasts this process. See prune().
+        self::flush("{$backup}.needed");
         $this->restoreFrom = $backup;
         $this->say('Replacing the local database...');
         $this->replaceWith($dump);
@@ -427,10 +425,21 @@ final class Sync
         // back into the server it came from.
         $this->wpOrFail(['db', 'export', '-', '--single-transaction', '--routines', '--events', '--hex-blob', '--set-gtid-purged=OFF'], 'The local backup', null, "{$file}.partial");
         Dump::check("{$file}.partial", 'local backup', array_map(static fn (string $name): string => $prefix.$name, self::CORE), false);
+        self::flush("{$file}.partial");
         if (file_exists($file) || ! rename("{$file}.partial", $file)) {
             throw new RuntimeException("Could not save the backup {$file}. Nothing was replaced.");
         }
         $this->backup = $file;
+    }
+
+    /** Creates the file if need be, and has it really on disk before the database is replaced. */
+    private static function flush(string $file): void
+    {
+        $handle = fopen($file, 'c');
+        if (! $handle || ! fsync($handle)) {
+            throw new RuntimeException("Could not write {$file}. Nothing was replaced.");
+        }
+        fclose($handle);
     }
 
     private function replaceWith(string $file): void

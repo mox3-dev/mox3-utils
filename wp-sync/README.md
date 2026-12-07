@@ -88,7 +88,7 @@ Files are in `~/.local/share/mox3-wp-sync/<database>/`, readable only by you. Th
 hold real customer data.
 
 **There is no undo for a successful pull.** Its backup is deleted once the new database
-is verified. If you may want the old database back, export it yourself first.
+is verified; if that fails, a warning names the file to delete. If you may want the old database back, export it yourself first.
 
 Any failure or Ctrl-C before that puts the old database back and keeps the backup. A
 later success does not delete it. Each failure keeps its own backup and the two newest
@@ -102,7 +102,7 @@ incomplete. The backup it needs has a `.needed` file next to it and is never del
 Use `db import -`, with the dash. Once the site works again, delete the backup, its
 `.needed` file and any `production-*` or `.partial` file left over.
 
-`--dump-only` files and old backups stay until you delete them.
+`--dump-only` files stay until you delete them.
 
 ## Logins
 
