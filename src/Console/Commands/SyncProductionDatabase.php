@@ -8,6 +8,7 @@ use Illuminate\Support\ConfigurationUrlParser;
 use InvalidArgumentException;
 use Mox3\Utils\DbSync\AccessSettings;
 use Mox3\Utils\DbSync\DatabaseTargets;
+use Mox3\Utils\DbSync\LocalListener;
 use Mox3\Utils\DbSync\MysqlOptionFile;
 use Mox3\Utils\DbSync\PdoIntrospector;
 use Mox3\Utils\DbSync\SameServerCheck;
@@ -100,6 +101,9 @@ class SyncProductionDatabase extends Command
 
         // Every job is checked before the first one runs.
         $refusal = $target === null ? null : SyncGuard::overwriteRefusal($source, $target, $pairs);
+        if ($target !== null && ! $pushRemote) {
+            $refusal ??= $this->tunnelRefusal($target);
+        }
         foreach ($protected as [$name, $server, $mysql]) {
             $refusal ??= SyncGuard::pushServerRefusal($target, $name, $server, ! $mysql);
         }
@@ -179,38 +183,82 @@ class SyncProductionDatabase extends Command
         return [[$source->database, $target?->database ?? $source->database]];
     }
 
+    /** A local import's target port may really lead to another server. Again before the drop. */
+    private function tunnelRefusal(AccessSettings $target): ?string
+    {
+        $tunnel = LocalListener::tunnelOn($target->effectiveHost(), $target->effectivePort());
+
+        return $tunnel === null ? null : "Refusing to import: {$tunnel} is listening on {$target->effectiveHost()}:{$target->effectivePort()}, so the target may be a database on another server. Close it, or point the default connection at MySQL on this machine.";
+    }
+
     /**
-     * Settings cannot show every way two connections reach one server, so when a
-     * target has the same name as a source, ask the servers before any dump or
-     * drop. No answer only warns, as a local target has already been checked to
-     * be local. (A push has its own, stricter check.)
+     * Settings cannot show every way two connections reach one server, so before
+     * a local import dumps or drops, ask the source and each production server
+     * that is remote, and any source that has a database of the target's name.
+     * No answer only warns: an unreachable server must not stop local work. (A
+     * push has its own, stricter check.)
      *
      * @param list<array{0:string, 1:string}> $pairs
      */
     private function confirmDifferentServers(AccessSettings $source, AccessSettings $target, array $pairs): bool
     {
         $database = SyncGuard::sharedDatabase($pairs);
-        if ($database === null) {
-            return true;
+        try {
+            $servers = $this->protectedServers($source);
+        } catch (InvalidArgumentException $e) {
+            $this->warn('Could not read the production connections: '.$e->getMessage());
+            $servers = [[(string) $this->option('source-connection'), $source, true]];
         }
 
-        $same = $this->sameLiveServer($source, $target);
+        $asked = [];
+        foreach ($servers as $i => [$name, $server, $mysql]) {
+            $isSource = $i === 0;
+            $place = $server->identity().($server->isTunnel() ? " {$server->sshTarget}" : '');
+            if (! $mysql || isset($asked[$place]) || ! (($isSource && $database !== null) || $this->isRemote($server))) {
+                continue;
+            }
+            $asked[$place] = true;
 
-        if ($same === true) {
-            $this->error("Refusing to overwrite '{$database}' with itself (source and target are the same server).");
+            try {
+                if (! $isSource) {
+                    if ($server->isTunnel() && $server->effectivePort() === $target->effectivePort()) {
+                        throw new RuntimeException("Its tunnel would use the target's port.");
+                    }
+                    $this->openTunnelIfNeeded($server, true);
+                }
+                $same = $this->sameLiveServer($server, $target, ! $isSource, 10);
+            } catch (Throwable $e) {
+                $same = null;
+                $this->warn($e->getMessage());
+            }
 
-            return false;
-        }
+            if ($same === true) {
+                $this->error($isSource && $database !== null
+                    ? "Refusing to overwrite '{$database}' with itself (source and target are the same server)."
+                    : "Refusing to import: the target is the same server as '{$name}', so it is not a local database.");
 
-        if ($same === null) {
-            $this->warn('Could not confirm that source and target are different servers. Continuing, because the target is local.');
+                return false;
+            }
+
+            if ($same === null) {
+                $this->warn("Could not confirm that the target is a different server from '{$name}'. Continuing, because the target is local.");
+            }
         }
 
         return true;
     }
 
+    private function isRemote(AccessSettings $server): bool
+    {
+        $host = $server->effectiveHost();
+
+        return ! $server->isDirect()
+            || LocalListener::tunnelOn($host, $server->effectivePort()) !== null
+            || (SyncGuard::localTargetRefusal($server, (array) config('mox3-utils.local_hosts', [])) !== null && ! LocalListener::isHere($host));
+    }
+
     /**
-     * The servers a push may not touch: the source's and each production
+     * The servers an import may not touch: the source's and each production
      * connection's. Unlike the source, a production connection may be one only
      * Laravel uses, so its url and read/write hosts count too.
      *
@@ -343,7 +391,7 @@ class SyncProductionDatabase extends Command
         }
     }
 
-    private function queryTarget(AccessSettings $target, string $sql): string
+    private function queryTarget(AccessSettings $target, string $sql, ?float $timeout = null): string
     {
         return $this->runShellCapture(sprintf(
             '%s --defaults-extra-file=%s %s --connect-timeout=10 --skip-force -N -B -e %s',
@@ -351,11 +399,11 @@ class SyncProductionDatabase extends Command
             escapeshellarg($this->optionFileFor($target)),
             $this->endpointOptions($target),
             escapeshellarg($sql)
-        ), 'target check');
+        ), 'target check', $timeout);
     }
 
     /** @return bool|null null when the servers could not tell */
-    private function sameLiveServer(AccessSettings $source, AccessSettings $target, bool $pinEndpoint = false): ?bool
+    private function sameLiveServer(AccessSettings $source, AccessSettings $target, bool $pinEndpoint = false, ?float $timeout = null): ?bool
     {
         $lock = 'mox3_sync_'.bin2hex(random_bytes(12));
 
@@ -367,16 +415,16 @@ class SyncProductionDatabase extends Command
             ],
             "SELECT CONCAT('moxheld=', GET_LOCK('{$lock}', 0));",
             '/\bmoxheld=1\b/',
-            function () use ($source, $lock, $pinEndpoint): string {
+            function () use ($source, $lock, $pinEndpoint, $timeout): string {
                 $sql = "SELECT CONCAT('moxlock=', IS_USED_LOCK('{$lock}') IS NOT NULL)";
 
                 // Pinned: the configured server, whatever ~/.my.cnf says.
-                return $pinEndpoint && ! $source->isSsh() ? $this->queryTarget($source, $sql) : $this->querySource($source, $sql);
+                return $pinEndpoint && ! $source->isSsh() ? $this->queryTarget($source, $sql, $timeout) : $this->querySource($source, $sql, $timeout);
             }
         );
     }
 
-    private function querySource(AccessSettings $source, string $sql): string
+    private function querySource(AccessSettings $source, string $sql, ?float $timeout = null): string
     {
         $command = $source->isSsh()
             ? ShellCommands::sshQueryCommand((string) $source->sshTarget, $source->username, $source->password, $sql)
@@ -387,7 +435,7 @@ class SyncProductionDatabase extends Command
                 escapeshellarg($sql)
             );
 
-        return $this->runShellCapture($command, 'server check');
+        return $this->runShellCapture($command, 'server check', $timeout);
     }
 
     /** Full dump → (backup) → reset → import lifecycle for one database. */
@@ -493,14 +541,14 @@ class SyncProductionDatabase extends Command
         return $target;
     }
 
-    private function openTunnelIfNeeded(AccessSettings $s): void
+    private function openTunnelIfNeeded(AccessSettings $s, bool $checkPort = false): void
     {
         if (! $s->isTunnel()) {
             return;
         }
 
         $key = "{$s->sshTarget} {$s->tunnelRemote} {$s->tunnelLocalPort}";
-        if ($this->option('push-remote')) {
+        if ($checkPort || $this->option('push-remote')) {
             if (isset($this->tunnels[$key])) {
                 return;
             }
@@ -513,7 +561,7 @@ class SyncProductionDatabase extends Command
 
         $this->info("Opening SSH tunnel {$s->sshTarget} → {$s->tunnelRemote} (local :{$s->tunnelLocalPort})");
         $tunnel = new SshTunnel((string) $s->sshTarget, (string) $s->tunnelRemote, (int) $s->tunnelLocalPort);
-        $tunnel->open();
+        $tunnel->open($checkPort ? 10 : 15);
         $this->tunnels[$key] = $tunnel;
     }
 
@@ -706,6 +754,8 @@ class SyncProductionDatabase extends Command
                 throw new RuntimeException("target database '{$target->database}' is no longer confirmed as safe to erase.");
             }
             $sql = ShellCommands::pushResetSql($target->database, $state === 'empty');
+        } elseif (($refusal = $this->tunnelRefusal($target)) !== null) {
+            throw new RuntimeException($refusal); // one may have opened during the dump
         }
 
         $this->info("Resetting target database {$target->database}");
@@ -815,11 +865,12 @@ class SyncProductionDatabase extends Command
         return $name;
     }
 
-    private function shellProcess(string|StdinCommand $command): Process
+    private function shellProcess(string|StdinCommand $command, ?float $timeout = null): Process
     {
         [$shell, $stdin] = $command instanceof StdinCommand ? [$command->command, $command->stdin] : [$command, null];
-        $process = new Process(['bash', '-c', 'set -o pipefail; '.$shell], input: $stdin);
-        $process->setTimeout(null);
+        // exec, so a timeout ends the (single) command and not only its shell.
+        $process = new Process(['bash', '-c', 'set -o pipefail; '.($timeout === null ? '' : 'exec ').$shell], input: $stdin);
+        $process->setTimeout($timeout);
 
         return $process;
     }
@@ -840,9 +891,9 @@ class SyncProductionDatabase extends Command
     }
 
     /** Run a shell command and return its stdout (used for ssh introspection). */
-    private function runShellCapture(string|StdinCommand $command, string $label): string
+    private function runShellCapture(string|StdinCommand $command, string $label, ?float $timeout = null): string
     {
-        $process = $this->shellProcess($command);
+        $process = $this->shellProcess($command, $timeout);
         $process->run();
 
         if (! $process->isSuccessful()) {
