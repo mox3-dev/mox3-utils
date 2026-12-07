@@ -156,8 +156,7 @@ final class PostgresSync
 
     private function import(AccessSettings $source, AccessSettings $target, string $targetName): int
     {
-        $app = PgEndpoint::fromAccess($target);
-        $admin = new LocalAdmin($this->adminLogin($app), $this->binaries, $this->runner);
+        $admin = new LocalAdmin($this->adminLogin(PgEndpoint::fromAccess($target)), $this->binaries, $this->runner);
 
         // Local first: what is wrong here shows before production is contacted.
         $local = $admin->facts($target->database);
@@ -185,7 +184,7 @@ final class PostgresSync
         }
 
         $staging = $admin->stage($target->database, $facts, $local);
-        $this->replace($admin, $staging, $app, $targetName, $facts, $set);
+        $this->replace($admin, $staging, $target, $targetName, $facts, $set);
 
         return 0;
     }
@@ -195,17 +194,22 @@ final class PostgresSync
      *
      * @param  array<string, mixed>  $facts  of the source
      */
-    private function replace(LocalAdmin $admin, Staging $staging, PgEndpoint $app, string $targetName, array $facts, PgBinarySet $set): void
+    private function replace(LocalAdmin $admin, Staging $staging, AccessSettings $target, string $targetName, array $facts, PgBinarySet $set): void
     {
         try {
             $this->info("Restoring into {$staging->name}");
             $admin->restore($staging, (string) $this->dumpFile, $set);
             $admin->checkInventory($staging, $facts['inventory'], $facts['major'] < 17);
-            $admin->checkLogin($staging, $app);
+            $admin->checkLogin($staging, PgEndpoint::fromAccess($target));
 
             DB::purge($targetName);
             // The last chance to stop: the swap itself runs to its end.
             $this->runner->throwIfInterrupted();
+            // Again: a tunnel may have opened on the target's port since the start.
+            $tunnel = LocalGuard::tunnelProblem($target);
+            if ($tunnel !== null) {
+                throw new \RuntimeException($tunnel);
+            }
             $admin->swap($staging);
         } catch (SwapUnknown $e) {
             throw $e;
@@ -414,9 +418,12 @@ final class PostgresSync
     private function targetProblems(AccessSettings $source, AccessSettings $target): array
     {
         $problems = LocalGuard::configProblems($target, self::localHosts(), $this->maintenanceDatabase());
-        $refusal = SyncGuard::overwriteRefusal($source, $target, [[$source->database, $target->database]]);
+        $refusals = [
+            SyncGuard::overwriteRefusal($source, $target, [[$source->database, $target->database]]),
+            LocalGuard::tunnelProblem($target),
+        ];
 
-        return $refusal === null ? $problems : [...$problems, $refusal];
+        return [...$problems, ...array_values(array_filter($refusals))];
     }
 
     /** @return list<string> */

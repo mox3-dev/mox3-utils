@@ -166,4 +166,56 @@ class SyncProductionPostgresGuardTest extends TestCase
                 ->assertExitCode(1);
         }
     }
+
+    public function test_cached_config_is_refused(): void
+    {
+        $file = sys_get_temp_dir().'/mox3_cached_config_'.bin2hex(random_bytes(4)).'.php';
+        $set = static function (?string $value): void {
+            putenv($value === null ? 'APP_CONFIG_CACHE' : "APP_CONFIG_CACHE={$value}");
+            unset($_ENV['APP_CONFIG_CACHE'], $_SERVER['APP_CONFIG_CACHE']);
+            if ($value !== null) {
+                $_ENV['APP_CONFIG_CACHE'] = $_SERVER['APP_CONFIG_CACHE'] = $value;
+            }
+        };
+        $set($file);
+        $clients = $this->fakeClients();
+
+        try {
+            touch($file);
+            $this->app->forgetInstance('config_loaded_from_cache'); // newer Laravel remembers
+            foreach ([['--force' => true], ['--dump-only' => true]] as $options) {
+                $this->artisan('db:sync-production', ['--source-connection' => 'pgprod'] + $options)
+                    ->expectsOutputToContain('php artisan config:clear')
+                    ->assertExitCode(1);
+            }
+            $this->assertFileDoesNotExist("{$clients}/ran");
+
+            // Not cached: the same run gets past it, to the clients.
+            unlink($file);
+            $this->app->forgetInstance('config_loaded_from_cache');
+            $this->artisan('db:sync-production', ['--source-connection' => 'pgprod', '--dump-only' => true])
+                ->doesntExpectOutputToContain('config:clear')
+                ->assertExitCode(1);
+            $this->assertFileExists("{$clients}/ran");
+        } finally {
+            $set(null);
+            @unlink($file);
+            array_map(unlink(...), glob("{$clients}/*"));
+            rmdir($clients);
+        }
+    }
+
+    /** Clients that only record that they ran. @return string their directory, set as bin_dir */
+    private function fakeClients(): string
+    {
+        $dir = sys_get_temp_dir().'/mox3_clients_'.bin2hex(random_bytes(4));
+        mkdir($dir, 0700);
+        foreach (['psql', 'pg_dump', 'pg_restore'] as $name) {
+            file_put_contents("{$dir}/{$name}", "#!/bin/sh\ntouch '{$dir}/ran'\nexit 2\n");
+            chmod("{$dir}/{$name}", 0700);
+        }
+        config(['mox3-utils.postgres.bin_dir' => $dir]);
+
+        return $dir;
+    }
 }

@@ -25,6 +25,8 @@ class FullSyncTest extends E2ETestCase
     /** @var list<string> */
     private array $passFilesBefore = [];
 
+    private ?Process $forwarder = null;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -33,6 +35,9 @@ class FullSyncTest extends E2ETestCase
 
     protected function tearDown(): void
     {
+        $this->forwarder?->stop();
+        $this->forwarder = null;
+
         try {
             $this->assertNothingOpen();
         } finally {
@@ -360,6 +365,65 @@ class FullSyncTest extends E2ETestCase
 
         $this->assertSame('400', $this->sourceSql('SELECT count(*) FROM sales.orders'));
         $this->assertSame("postgres\nprecious\nsource_app", self::$production->sql('SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1'));
+    }
+
+    /** The port leads to a server that passes every other check, as a forward to a third server would. */
+    #[DataProvider('tunnelHosts')]
+    public function test_a_tunnel_that_listens_on_the_targets_port_is_refused(string $host): void
+    {
+        config(['database.connections.local.host' => $host]);
+        $port = $this->forwardTarget('ssh', self::$local->port());
+        $seen = $this->workDir.'/psql-ran';
+        $this->postgresConfig(['bin_dir' => $this->wrap('psql', 'touch '.escapeshellarg($seen).'; feed "$@"')]);
+
+        $output = $this->assertRefused("is listening on {$host}:{$port}");
+        $this->assertMatchesRegularExpression('/Refusing to import: ssh \(process \d+\)/', $output);
+        $this->assertFileDoesNotExist($seen, 'A client connected before the refusal.');
+
+        // A dump writes to no database, so the target does not matter.
+        $this->assertSame(0, $this->sync(['--dump-only' => true])[0]);
+    }
+
+    /** @return list<array{0: string}> */
+    public static function tunnelHosts(): array
+    {
+        return [['127.0.0.1'], ['localhost']];
+    }
+
+    public function test_the_same_forward_under_a_name_that_is_no_tunnel_imports(): void
+    {
+        $this->forwardTarget('limactl', self::$local->port());
+
+        $this->assertSyncs();
+        $this->assertFullCopy();
+    }
+
+    public function test_a_tunnel_that_opens_during_the_sync_stops_the_swap(): void
+    {
+        $this->forwardTarget('limactl', self::$local->port(), 'ssh', self::$local->port());
+        $this->switchAfterRestore();
+
+        $this->assertRefused('Refusing to import: ssh (process');
+        $this->assertFileExists($this->workDir.'/ready');
+    }
+
+    public function test_a_port_that_comes_to_lead_to_another_server_stops_the_sync(): void
+    {
+        // The admin login works there too, so only the system identifier tells them apart.
+        self::$production->sql('CREATE ROLE '.PgCluster::quoteIdent(self::$local->superuser).' SUPERUSER LOGIN PASSWORD '.PgCluster::quoteLiteral(self::$local->password));
+        $list = 'SELECT oid, datname FROM pg_database ORDER BY 1';
+        $before = self::$production->sql($list);
+        $this->forwardTarget('limactl', self::$local->port(), 'limactl', self::$production->port());
+        $this->switchAfterRestore();
+
+        [$exit, $output] = $this->sync();
+
+        $this->assertSame(1, $exit, $output);
+        $this->assertFileExists($this->workDir.'/ready');
+        $this->assertStringContainsString('this is not the Postgres server seen at the start of the sync', $output);
+        $this->assertStringContainsString('may be left on the local server', $output); // it cannot get there to clean up
+        $this->assertSame($before, self::$production->sql($list));
+        $this->assertSame(self::CANARY, $this->localSql('SELECT note FROM public.local_canary'));
     }
 
     public function test_a_tunnel_on_the_local_server_port_is_refused(): void
@@ -739,6 +803,26 @@ class FullSyncTest extends E2ETestCase
         $this->tunnelPort = $mode === 'tunnel' ? $port : null;
 
         return $log;
+    }
+
+    /** Point the default connection at a forwarder that looks like the named process. @return int its port */
+    private function forwardTarget(string $name, int $to, string $nextName = 'limactl', ?int $next = null): int
+    {
+        $port = PgCluster::freePort();
+        $support = __DIR__.'/support';
+        $this->forwarder = new Process(['/bin/bash', "{$support}/switching-forwarder.sh", $this->workDir, PHP_BINARY, "{$support}/forwarder.php", $port, $name, $to, $nextName, $next ?? $to]);
+        $this->forwarder->start();
+        $this->waitFor($this->forwarder, fn (): bool => is_file($this->workDir.'/started'));
+        config(['database.connections.local.port' => $port]);
+
+        return $port;
+    }
+
+    /** Make the forwarder switch between the restore and the checks that follow it. */
+    private function switchAfterRestore(): void
+    {
+        [$go, $ready] = [escapeshellarg($this->workDir.'/go'), escapeshellarg($this->workDir.'/ready')];
+        $this->postgresConfig(['bin_dir' => $this->wrapRestore("\"\$real\" \"\$@\" || exit; touch {$go}; until [ -e {$ready} ]; do sleep 0.05; done")]);
     }
 
     /** @param  array<string, mixed>  $settings */

@@ -197,4 +197,15 @@ class LocalGuardTest extends TestCase
 
         $this->assertNotSame([], LocalGuard::configProblems($target, [], 'postgres'));
     }
+
+    public function test_a_port_that_cannot_be_checked_for_a_tunnel_is_refused(): void
+    {
+        foreach (['127.0.0.1', '::1', 'localhost', 'LOCALHOST'] as $host) {
+            $this->assertStringContainsString('lsof is not installed', (string) LocalGuard::tunnelProblem($this->target($host), ''), $host);
+        }
+        // A socket has no port, and another machine's listeners are not visible from here.
+        foreach (['', '/var/run/postgresql', '192.0.2.1'] as $host) {
+            $this->assertNull(LocalGuard::tunnelProblem($this->target($host), ''), $host);
+        }
+    }
 }

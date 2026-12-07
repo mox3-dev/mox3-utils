@@ -467,9 +467,11 @@ keep reconnecting and the swap cannot get the lock, nothing changes.
 - A second local Postgres made by a physical backup of production has production's
   system identifier and is refused as the same cluster.
 - Never forward a local port or socket to another server and use it as the default
-  connection. The sync refuses if it leads to the source's own cluster or to a
-  server whose address is not local, but a forward to a third server's own loopback
-  looks local and would be replaced.
+  connection. Before connecting, and again right before the swap, the import refuses
+  if a known tunnel or proxy (ssh, cloud-sql-proxy, kubectl and the like) is listening
+  on the target's port. It needs `lsof` for that and refuses without it. It also
+  refuses the source's own cluster and a server whose address is not local. It cannot
+  see a forwarded socket, another user's tunnel, or a forwarder it does not know.
 - A materialized view whose owner is subject to row level security fails the
   restore. The live database is untouched; fix the owner or the view on the source.
 - Tablespaces are not restored. Foreign servers and `pg_cron` jobs come along and
