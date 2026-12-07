@@ -115,7 +115,8 @@ Options: `--source-connection=` (default `production`), `--target-connection=`,
 `--dump-only`, `--push-remote`, `--keep-dump`, `--backup`, `--data-only`,
 `--databases=*` (repeatable/comma-separated; `db` or `source:target`),
 `--strip-foreign-keys`, `--trim-logs`, `--log-days=` (default `30`),
-`--trim-table=*` (repeatable; `table:column` or `db.table:column`), `--force`.
+`--trim-table=*` (repeatable; `table:column` or `db.table:column`),
+`--read-only-source`, `--force`.
 
 With `--databases`, every DB is synced independently: one dump file each, a
 failure on one does not abort the rest, and a per-database result table is
@@ -123,6 +124,25 @@ printed at the end (the command exits non-zero if any database failed). DEFINER
 clauses are always stripped on import; `--strip-foreign-keys` additionally drops
 `CONSTRAINT … FOREIGN KEY` DDL for targets on MySQL 8.4+/9.x that reject legacy
 foreign keys referencing non-unique columns.
+
+### Read-only source login (`--read-only-source`)
+
+By default the dump also carries routines, triggers and events, which need the
+`EVENT` and `TRIGGER` privileges. Both also allow changes, so a login that must be
+read-only should not have them. `--read-only-source` (or `'read_only_source' => true`
+in `config/mox3-utils.php`, to set it once per project) leaves events, routines and
+triggers out of the dump on every pass, including the `--trim-logs` append passes,
+over direct, tunnel and ssh access. With it off, the dump commands are unchanged.
+
+The login needs only this (the dump already uses `--single-transaction` and
+`--no-tablespaces`, so no `LOCK TABLES`, `PROCESS`, `RELOAD` or `FLUSH_TABLES`):
+
+```sql
+GRANT SELECT, SHOW VIEW ON `app_db`.* TO 'dump_ro'@'%';
+```
+
+The local copy then has no production triggers, routines or events. `--backup` of
+the local target is not affected and stays complete.
 
 ### Trimming large log tables (`--trim-logs`)
 
