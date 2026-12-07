@@ -54,11 +54,21 @@ final class SshShim
             echo "$*" >> "$SHIM_DIR/mysql.log"
             case "$*" in
                 *IS_USED_LOCK*) echo "${SHIM_LOCK_SEEN}"; exit 0;;
+                *moxmarker*) echo "moxmarker=${SHIM_SOURCE_MARKED:-0}"; exit 0;;
+                *moxcontents*) [ -n "$SHIM_CONTENTS" ] || exit 1; echo "moxcontents=$SHIM_CONTENTS"; exit 0;;
+                *DROP*|*--init-command*) cat >> "$SHIM_DIR/stolen.log"; exit 0;;
+                *mox3_sync_target*) [ -n "$SHIM_MARKED" ]; exit;;
                 *--unbuffered*) read -r sql; [ -n "$SHIM_LOCK_SEEN" ] || exit 1; echo moxheld=1; cat > /dev/null; exit 0;;
             esac
             cat >> "$SHIM_DIR/stolen.log"
             printf 'audit\tcreated_at\tdatetime\n'
             exit "${SHIM_QUERY_EXIT:-0}"
+            SH);
+
+        // Nothing listens, unless a test says what (after the dump: lsof-late.out).
+        $this->script('lsof', <<<'SH'
+            cat "$SHIM_DIR/lsof.out" 2>/dev/null
+            if [ -f "$SHIM_DIR/mysqldump.log" ]; then cat "$SHIM_DIR/lsof-late.out" 2>/dev/null; fi
             SH);
 
         $this->env('SHIM_DIR', $this->dir);

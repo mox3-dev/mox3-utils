@@ -173,6 +173,7 @@ class SyncProductionSafetyTest extends TestCase
         $this->assertRefused('mox3-utils.push_remote_targets', $options);
 
         $this->app['config']->set('mox3-utils.push_remote_targets', ['staging']);
+        $this->shim->env('SHIM_LOCK_SEEN', 'moxlock=0');
         $this->assertReachesSsh($options);
     }
 
@@ -204,5 +205,123 @@ class SyncProductionSafetyTest extends TestCase
     {
         $this->shim->env('PRODUCTION_ACCESS', 'direct');
         $this->assertRefused("overwrite 'b'", ['--force' => true, '--databases' => ['a:x,b']]);
+    }
+
+    /** A listener on the target's port, as lsof reports it. The process id does not exist. */
+    private function listener(string $command, string $file = 'lsof.out'): void
+    {
+        file_put_contents("{$this->shim->dir}/{$file}", "p99999999\nc{$command}\nf5\nn127.0.0.1:1\n");
+    }
+
+    public function test_default_import_refuses_a_tunnel_on_the_targets_port_even_with_force(): void
+    {
+        $this->listener('ssh');
+        $this->assertRefused('ssh (process 99999999) is listening on 127.0.0.1:1', ['--force' => true]);
+
+        // A listed name that resolves to this machine (tests cannot edit the hosts file).
+        $this->app['config']->set('database.connections.mysql.host', '127.1');
+        $this->app['config']->set('mox3-utils.local_hosts', ['127.1']);
+        $this->assertRefused('is listening', ['--force' => true]);
+    }
+
+    public function test_local_listener_or_a_socket_imports(): void
+    {
+        $this->listener('mysqld');
+        $this->assertReachesSsh(['--force' => true]);
+
+        unlink($this->shim->dir.'/ssh.log');
+        $this->listener('ssh');
+        $this->app['config']->set('database.connections.mysql.host', 'localhost');
+        $this->assertReachesSsh(['--force' => true]);
+    }
+
+    public function test_dump_only_ignores_the_listener(): void
+    {
+        $this->listener('ssh');
+        $this->assertSame(0, Artisan::call('db:sync-production', ['--dump-only' => true]), Artisan::output());
+    }
+
+    public function test_tunnel_opened_during_the_dump_stops_the_drop(): void
+    {
+        $this->listener('ssh', 'lsof-late.out');
+        $this->assertSame(1, Artisan::call('db:sync-production', ['--force' => true]));
+        $this->assertStringContainsString('is listening', Artisan::output());
+        $this->assertNotSame('', $this->shim->log('mysqldump'));
+        $this->assertStringNotContainsString('DROP DATABASE', $this->shim->log('mysql'));
+    }
+
+    /** @return array{0:int, 1:string} a default import, whose database names differ */
+    private function import(string $lockSeen, array $options = []): array
+    {
+        $this->shim->env('SHIM_LOCK_SEEN', $lockSeen);
+
+        return [Artisan::call('db:sync-production', ['--force' => true] + $options), Artisan::output()];
+    }
+
+    public function test_remote_source_on_the_same_live_server_is_refused_whatever_the_names(): void
+    {
+        [$code, $output] = $this->import('moxlock=1');
+        $this->assertSame(1, $code, $output);
+        $this->assertStringContainsString("the same server as 'production'", $output);
+        $this->assertNothingDumpedOrDropped();
+
+        [$code, $output] = $this->import('');
+        $this->assertSame(0, $code, $output);
+        $this->assertStringContainsString('Could not confirm', $output);
+    }
+
+    public function test_each_remote_production_server_is_asked_once(): void
+    {
+        $connection = $this->app['config']->get('database.connections.staging');
+        foreach (['live' => 'live.invalid', 'live_ro' => 'live.invalid', 'here' => '127.0.0.1', 'sail' => 'mysql.invalid'] as $name => $host) {
+            $this->app['config']->set("database.connections.{$name}", ['host' => $host, 'port' => 2, 'database' => $name] + $connection);
+        }
+        $this->app['config']->set('mox3-utils.production_connections', ['live', 'live_ro', 'here', 'sail']);
+        $this->app['config']->set('mox3-utils.local_hosts', ['mysql.invalid']);
+
+        [$code, $output] = $this->import('moxlock=0', ['--source-connection' => 'staging']);
+        $this->assertSame(0, $code, $output);
+        $log = $this->shim->log('mysql');
+        $this->assertSame(3, substr_count($log, 'IS_USED_LOCK'), $log); // staging, production over ssh, live
+        $this->assertSame(1, preg_match_all('/--host=live.invalid .*IS_USED_LOCK/', $log));
+
+        [$code, $output] = $this->import('moxlock=1', ['--source-connection' => 'here']);
+        $this->assertSame(1, $code, $output);
+    }
+
+    public function test_local_to_local_copy_asks_nothing(): void
+    {
+        $this->shim->env('PRODUCTION_ACCESS', 'direct');
+        [$code, $output] = $this->import('moxlock=1');
+        $this->assertSame(0, $code, $output);
+        $this->assertStringNotContainsString('IS_USED_LOCK', $this->shim->log('mysql'));
+    }
+
+    public function test_source_behind_a_tunnel_opened_by_hand_is_asked(): void
+    {
+        $this->shim->env('PRODUCTION_ACCESS', 'direct');
+        $this->app['config']->set('database.connections.mysql.host', 'localhost');
+        $this->listener('ssh');
+        [$code, $output] = $this->import('moxlock=1');
+        $this->assertSame(1, $code, $output);
+    }
+
+    public function test_unusable_second_production_connection_only_warns(): void
+    {
+        $this->shim->env('PRODUCTION_ACCESS', 'tunnel');
+        $this->shim->env('PRODUCTION_TUNNEL_REMOTE', 'db.invalid:3306');
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        // Port 1 is the target's own: a tunnel there would become the target.
+        foreach (['1', substr(strrchr(stream_socket_get_name($listener, false), ':'), 1)] as $port) {
+            $this->shim->env('PRODUCTION_TUNNEL_LOCAL_PORT', $port);
+            [$code, $output] = $this->import('moxlock=0', ['--source-connection' => 'staging']);
+            $this->assertSame(0, $code, $output);
+            $this->assertStringContainsString("Could not confirm that the target is a different server from 'production'", $output);
+            $this->assertSame('', $this->shim->log('ssh'));
+        }
+
+        $this->app['config']->set('database.connections.production.url', 'mysql://u:p@h:99999999/x');
+        [$code, $output] = $this->import('moxlock=0', ['--source-connection' => 'staging']);
+        $this->assertSame(0, $code, $output);
     }
 }

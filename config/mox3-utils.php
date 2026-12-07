@@ -52,8 +52,10 @@ return [
     |
     | A default import erases the default connection's database, so it only runs
     | when that database is local: loopback, a socket, or a host listed here
-    | (exact name, for example the Docker or Sail service 'mysql'). Never list a
-    | server that is not this machine. --force does not override this.
+    | (exact name, for example the Docker or Sail service 'mysql'). For Postgres
+    | an entry also matches the address the target server answers on, so a Docker
+    | Postgres server's address works too. Top-level key, shared by both drivers.
+    | Never list a server that is not this machine. --force does not override this.
     |
     */
 
@@ -65,11 +67,25 @@ return [
     |--------------------------------------------------------------------------
     |
     | Connection names allowed as --target-connection with --push-remote. Empty
-    | turns --push-remote off. Never list production.
+    | turns --push-remote off. Never list production. The target database must
+    | also be empty or hold the mox3_sync_target table (see db-sync/README.md).
     |
     */
 
     'push_remote_targets' => [],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Production connections
+    |--------------------------------------------------------------------------
+    |
+    | --push-remote never erases anything on these connections' servers. List
+    | every connection that reaches production under any name. 'production' and
+    | 'prod' are always included.
+    |
+    */
+
+    'production_connections' => ['production'],
 
     /*
     |--------------------------------------------------------------------------
@@ -85,5 +101,30 @@ return [
     */
 
     'read_only_source' => false,
+
+    /*
+    |--------------------------------------------------------------------------
+    | Postgres
+    |--------------------------------------------------------------------------
+    |
+    | Only used when --source-connection is a pgsql connection. A published copy
+    | of this file must contain this block for the env names below to apply.
+    |
+    | admin_username / admin_password: the local superuser that recreates the
+    | database. Empty means the default connection's own login. Host and port
+    | always come from the default connection.
+    |
+    | maintenance_database: where the admin connects to create and rename.
+    |
+    | bin_dir: folder with psql, pg_dump and pg_restore. Empty means search.
+    |
+    */
+
+    'postgres' => [
+        'admin_username' => env('DB_SYNC_ADMIN_USERNAME'),
+        'admin_password' => env('DB_SYNC_ADMIN_PASSWORD'),
+        'maintenance_database' => env('DB_SYNC_MAINTENANCE_DATABASE', 'postgres'),
+        'bin_dir' => env('DB_SYNC_PG_BIN_DIR'),
+    ],
 
 ];
