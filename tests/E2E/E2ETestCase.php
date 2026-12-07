@@ -29,6 +29,8 @@ abstract class E2ETestCase extends TestCase
 
     protected const APP_ROLES = ['app_owner', 'app_rw', 'app_ro'];
 
+    protected const SSH = 'deploy@db.example.com';
+
     protected const CANARY = 'local data, not production';
 
     /** @var bool never read an .env file */
@@ -305,6 +307,165 @@ abstract class E2ETestCase extends TestCase
         }
 
         return $forms;
+    }
+
+    /** @return int the tunnel's local port */
+    protected function useMode(string $mode): int
+    {
+        $port = PgCluster::freePort();
+        $this->setProductionEnv(match ($mode) {
+            'direct' => [],
+            'ssh' => ['ACCESS' => 'ssh', 'SSH' => self::SSH],
+            'tunnel' => [
+                'ACCESS' => 'tunnel', 'SSH' => self::SSH,
+                'TUNNEL_REMOTE' => '127.0.0.1:'.self::$production->port(), 'TUNNEL_LOCAL_PORT' => $port,
+            ],
+        });
+        if ($mode === 'tunnel') {
+            config(['database.connections.production.port' => 1]); // must not be used
+        }
+
+        return $port;
+    }
+
+    /** @return list<string> "schema.table|rows" for every table and materialized view */
+    protected function rowCounts(PgCluster $cluster, string $database): array
+    {
+        $query = $cluster->sql(<<<'SQL'
+            SELECT string_agg(format('SELECT %L, count(*) FROM %I.%I', nspname || '.' || relname, nspname, relname), ' UNION ALL ')
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE relkind IN ('r', 'p', 'm') AND nspname !~ '^pg_' AND nspname <> 'information_schema'
+            SQL, $database);
+        $counts = explode("\n", $cluster->sql($query, $database));
+        sort($counts);
+
+        return $counts;
+    }
+
+    /** @return list<string> */
+    protected function schemas(PgCluster $cluster, string $database): array
+    {
+        return explode("\n", $cluster->sql(
+            "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY nspname COLLATE \"C\"",
+            $database,
+        ));
+    }
+
+    /** Both databases have the same schemas, rows and sequence positions. */
+    protected function assertSameDataAsSource(string $database = self::LOCAL_DB): void
+    {
+        $this->assertSame($this->schemas(self::$production, self::SOURCE_DB), $this->schemas(self::$local, $database));
+
+        $relations = "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'";
+        foreach ([
+            "SELECT string_agg(format('SELECT %L, count(*), md5(string_agg(t::text, chr(10) ORDER BY t::text COLLATE \"C\")) FROM %I.%I t', c.oid::regclass, nspname, relname), ' UNION ALL ' ORDER BY nspname, relname) {$relations} AND relkind IN ('r', 'p', 'm')",
+            "SELECT string_agg(format('SELECT %L, last_value, is_called FROM %I.%I', c.oid::regclass, nspname, relname), ' UNION ALL ' ORDER BY nspname, relname) {$relations} AND relkind = 'S'",
+        ] as $makeQuery) {
+            $query = 'SET search_path = pg_catalog; '.$this->sourceSql("SET search_path = pg_catalog; {$makeQuery}");
+            $there = $this->sourceSql($query);
+            $this->assertGreaterThan(5, substr_count($there, "\n"));
+            $this->assertSame($there, self::$local->sql($query, $database));
+        }
+    }
+
+    /**
+     * A bin dir where one client is a bash script. It has the real client as $real; a psql script also has its
+     * input as $sql, and runs the real one with: feed "$@".
+     */
+    protected function wrap(string $binary, string $body): string
+    {
+        $dir = $this->workDir.'/bin_'.bin2hex(random_bytes(4));
+        mkdir($dir, 0700);
+        foreach (['psql', 'pg_dump', 'pg_restore'] as $name) {
+            $real = self::$local->binDir.'/'.$name;
+            if ($name !== $binary) {
+                symlink($real, "{$dir}/{$name}");
+
+                continue;
+            }
+            file_put_contents("{$dir}/{$name}", implode("\n", [
+                '#!/bin/bash',
+                'real='.escapeshellarg($real),
+                'if [ "$1" = --version ]; then exec "$real" --version; fi',
+                $name === 'psql' ? 'sql=$(cat); feed() { "$real" "$@" <<< "$sql"; }' : '',
+                $body,
+                '',
+            ]));
+            chmod("{$dir}/{$name}", 0700);
+        }
+
+        return $dir;
+    }
+
+    /** Each app role has on the local database exactly the rights it has on the source. */
+    protected function assertRolesMatchSource(string $database = self::LOCAL_DB): void
+    {
+        $matrix = <<<'SQL'
+            SET search_path = pg_catalog;
+            WITH r AS (SELECT unnest(ARRAY['app_owner', 'app_rw', 'app_ro']) r),
+            n AS (SELECT * FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'),
+            c AS (SELECT c.* FROM pg_class c JOIN n ON n.oid = c.relnamespace),
+            p AS (
+                SELECT r, 'schema ' || nspname o, v, has_schema_privilege(r, n.oid, v) ok FROM r, n, unnest(ARRAY['USAGE', 'CREATE', 'USAGE WITH GRANT OPTION']) v
+                UNION ALL SELECT r, c.oid::regclass::text, v, has_table_privilege(r, c.oid, v) FROM r, c,
+                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'SELECT WITH GRANT OPTION']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
+                UNION ALL SELECT r, c.oid::regclass || '.' || attname, v, has_column_privilege(r, c.oid, attnum, v) FROM r, c JOIN pg_attribute a ON attrelid = c.oid AND attnum > 0 AND NOT attisdropped,
+                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
+                UNION ALL SELECT r, c.oid::regclass::text, v, CASE WHEN relkind = 'S' THEN has_sequence_privilege(r, c.oid, v) END FROM r, c, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) v WHERE relkind = 'S'
+                UNION ALL SELECT r, f.oid::regprocedure::text, 'EXECUTE', has_function_privilege(r, f.oid, 'EXECUTE') FROM r, pg_proc f JOIN n ON n.oid = pronamespace
+                UNION ALL SELECT r, 'type ' || format_type(t.oid, NULL), 'USAGE', has_type_privilege(r, t.oid, 'USAGE') FROM r, pg_type t JOIN n ON n.oid = typnamespace
+                UNION ALL SELECT r.r, 'member of ' || x.r, 'USAGE', pg_has_role(r.r, x.r, 'USAGE') FROM r, r x
+            )
+            SELECT r, o, v, ok FROM p ORDER BY r COLLATE "C", o COLLATE "C", v COLLATE "C"
+            SQL;
+        $expected = $this->sourceSql($matrix);
+        $this->assertSame($expected, self::$local->sql($matrix, $database));
+        $this->assertGreaterThan(500, substr_count($expected, "\n"));
+        $this->assertStringContainsString('|t', $expected);
+        $this->assertStringContainsString('|f', $expected);
+
+        // For real, with the roles' own logins.
+        $denied = $allowed = 0;
+        foreach (self::APP_ROLES as $role) {
+            foreach ([
+                'SELECT count(*), sum(total) FROM sales.orders',
+                'SELECT id, name, email FROM app.customers ORDER BY id',
+                'SELECT md5(string_agg(avatar::text || tax_number, \',\' ORDER BY id)) FROM app.customers',
+                'SELECT title FROM app.documents ORDER BY id',
+                'SELECT note FROM billing.private_notes ORDER BY id',
+                'SELECT billing.count_private_notes()',
+                'SELECT owner_name FROM sales.leads ORDER BY id',
+                'SELECT count(*) FROM reporting.daily_totals',
+                'SELECT sum(total) FROM reporting.order_list',
+                'SELECT count(*) FROM billing.invoices',
+                'SELECT migration FROM public.migrations ORDER BY id',
+                "INSERT INTO app.documents (customer_id, title) VALUES (1, 'x') RETURNING id",
+                "INSERT INTO app.documents (customer_id, title, published) VALUES (1, 'x', true)",
+                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (1, 1, '2026-01-01') RETURNING id",
+                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (99, 1, '2026-01-01')",
+                'UPDATE inventory.products SET stock = 1 RETURNING sku',
+                'UPDATE billing.invoices SET amount = 1',
+                'UPDATE billing.invoices SET order_id = 1',
+                'DELETE FROM app.customers WHERE id = 3 RETURNING id',
+                "SELECT nextval('billing.invoice_numbers')",
+                'CREATE TABLE app.made_here (id int)',
+                'DROP TABLE inventory.audit',
+                'ALTER TABLE app.documents DISABLE ROW LEVEL SECURITY',
+            ] as $sql) {
+                $run = static function (PgCluster $cluster, string $db, string $password) use ($sql, $role): string {
+                    try {
+                        return 'ok: '.$cluster->sql("BEGIN;\n{$sql};\nROLLBACK;", $db, $role, $password);
+                    } catch (\RuntimeException $e) {
+                        return 'error: '.substr($e->getMessage(), (int) strpos($e->getMessage(), 'ERROR:'));
+                    }
+                };
+                $there = $run(self::$production, self::SOURCE_DB, self::productionPassword($role));
+                $this->assertSame($there, $run(self::$local, $database, self::localPassword($role)), "{$role}: {$sql}");
+                str_starts_with($there, 'ok') ? $allowed++ : $denied++;
+            }
+        }
+        $this->assertGreaterThan(20, $allowed);
+        $this->assertGreaterThan(15, $denied);
     }
 
     private function resetClusters(): void

@@ -726,72 +726,7 @@ class LocalAdminTest extends E2ETestCase
     {
         $this->synced();
 
-        $matrix = <<<'SQL'
-            SET search_path = pg_catalog;
-            WITH r AS (SELECT unnest(ARRAY['app_owner', 'app_rw', 'app_ro']) r),
-            n AS (SELECT * FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'),
-            c AS (SELECT c.* FROM pg_class c JOIN n ON n.oid = c.relnamespace),
-            p AS (
-                SELECT r, 'schema ' || nspname o, v, has_schema_privilege(r, n.oid, v) ok FROM r, n, unnest(ARRAY['USAGE', 'CREATE', 'USAGE WITH GRANT OPTION']) v
-                UNION ALL SELECT r, c.oid::regclass::text, v, has_table_privilege(r, c.oid, v) FROM r, c,
-                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'SELECT WITH GRANT OPTION']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
-                UNION ALL SELECT r, c.oid::regclass || '.' || attname, v, has_column_privilege(r, c.oid, attnum, v) FROM r, c JOIN pg_attribute a ON attrelid = c.oid AND attnum > 0 AND NOT attisdropped,
-                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
-                UNION ALL SELECT r, c.oid::regclass::text, v, CASE WHEN relkind = 'S' THEN has_sequence_privilege(r, c.oid, v) END FROM r, c, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) v WHERE relkind = 'S'
-                UNION ALL SELECT r, f.oid::regprocedure::text, 'EXECUTE', has_function_privilege(r, f.oid, 'EXECUTE') FROM r, pg_proc f JOIN n ON n.oid = pronamespace
-                UNION ALL SELECT r, 'type ' || format_type(t.oid, NULL), 'USAGE', has_type_privilege(r, t.oid, 'USAGE') FROM r, pg_type t JOIN n ON n.oid = typnamespace
-                UNION ALL SELECT r.r, 'member of ' || x.r, 'USAGE', pg_has_role(r.r, x.r, 'USAGE') FROM r, r x
-            )
-            SELECT r, o, v, ok FROM p ORDER BY r COLLATE "C", o COLLATE "C", v COLLATE "C"
-            SQL;
-        $expected = $this->sourceSql($matrix);
-        $this->assertSame($expected, $this->localSql($matrix));
-        $this->assertGreaterThan(500, substr_count($expected, "\n"));
-        $this->assertStringContainsString('|t', $expected);
-        $this->assertStringContainsString('|f', $expected);
-
-        // For real, with the roles' own logins.
-        $denied = $allowed = 0;
-        foreach (self::APP_ROLES as $role) {
-            foreach ([
-                'SELECT count(*), sum(total) FROM sales.orders',
-                'SELECT id, name, email FROM app.customers ORDER BY id',
-                'SELECT md5(string_agg(avatar::text || tax_number, \',\' ORDER BY id)) FROM app.customers',
-                'SELECT title FROM app.documents ORDER BY id',
-                'SELECT note FROM billing.private_notes ORDER BY id',
-                'SELECT billing.count_private_notes()',
-                'SELECT owner_name FROM sales.leads ORDER BY id',
-                'SELECT count(*) FROM reporting.daily_totals',
-                'SELECT sum(total) FROM reporting.order_list',
-                'SELECT count(*) FROM billing.invoices',
-                'SELECT migration FROM public.migrations ORDER BY id',
-                "INSERT INTO app.documents (customer_id, title) VALUES (1, 'x') RETURNING id",
-                "INSERT INTO app.documents (customer_id, title, published) VALUES (1, 'x', true)",
-                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (1, 1, '2026-01-01') RETURNING id",
-                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (99, 1, '2026-01-01')",
-                'UPDATE inventory.products SET stock = 1 RETURNING sku',
-                'UPDATE billing.invoices SET amount = 1',
-                'UPDATE billing.invoices SET order_id = 1',
-                'DELETE FROM app.customers WHERE id = 3 RETURNING id',
-                "SELECT nextval('billing.invoice_numbers')",
-                'CREATE TABLE app.made_here (id int)',
-                'DROP TABLE inventory.audit',
-                'ALTER TABLE app.documents DISABLE ROW LEVEL SECURITY',
-            ] as $sql) {
-                $run = static function (PgCluster $cluster, string $db, string $password) use ($sql, $role): string {
-                    try {
-                        return 'ok: '.$cluster->sql("BEGIN;\n{$sql};\nROLLBACK;", $db, $role, $password);
-                    } catch (\RuntimeException $e) {
-                        return 'error: '.substr($e->getMessage(), (int) strpos($e->getMessage(), 'ERROR:'));
-                    }
-                };
-                $there = $run(self::$production, self::SOURCE_DB, self::productionPassword($role));
-                $this->assertSame($there, $run(self::$local, self::LOCAL_DB, self::localPassword($role)), "{$role}: {$sql}");
-                str_starts_with($there, 'ok') ? $allowed++ : $denied++;
-            }
-        }
-        $this->assertGreaterThan(20, $allowed);
-        $this->assertGreaterThan(15, $denied);
+        $this->assertRolesMatchSource();
     }
 
     /** The whole sequence, as a sync runs it. */
@@ -904,35 +839,6 @@ class LocalAdminTest extends E2ETestCase
         $name = addcslashes($database, "\\'");
 
         return new \PDO("pgsql:host=127.0.0.1;port=".self::$local->port().";dbname='{$name}';sslmode=disable", $role, self::localPassword($role));
-    }
-
-    /**
-     * A bin dir where one client is a bash script. It has the real client as $real; a psql script also has its
-     * input as $sql, and runs the real one with: feed "$@".
-     */
-    private function wrap(string $binary, string $body): string
-    {
-        $dir = $this->workDir.'/bin_'.bin2hex(random_bytes(4));
-        mkdir($dir, 0700);
-        foreach (['psql', 'pg_dump', 'pg_restore'] as $name) {
-            $real = self::$local->binDir.'/'.$name;
-            if ($name !== $binary) {
-                symlink($real, "{$dir}/{$name}");
-
-                continue;
-            }
-            file_put_contents("{$dir}/{$name}", implode("\n", [
-                '#!/bin/bash',
-                'real='.escapeshellarg($real),
-                'if [ "$1" = --version ]; then exec "$real" --version; fi',
-                $name === 'psql' ? 'sql=$(cat); feed() { "$real" "$@" <<< "$sql"; }' : '',
-                $body,
-                '',
-            ]));
-            chmod("{$dir}/{$name}", 0700);
-        }
-
-        return $dir;
     }
 
     /** @param  callable(): mixed  $call */

@@ -18,8 +18,6 @@ use PHPUnit\Framework\Attributes\DataProvider;
 
 class DumpTest extends E2ETestCase
 {
-    private const SSH = 'deploy@db.example.com';
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -237,25 +235,6 @@ class DumpTest extends E2ETestCase
         $this->assertSame('', file_get_contents($sshLog));
     }
 
-    /** @return int the tunnel's local port */
-    private function useMode(string $mode): int
-    {
-        $port = PgCluster::freePort();
-        $this->setProductionEnv(match ($mode) {
-            'direct' => [],
-            'ssh' => ['ACCESS' => 'ssh', 'SSH' => self::SSH],
-            'tunnel' => [
-                'ACCESS' => 'tunnel', 'SSH' => self::SSH,
-                'TUNNEL_REMOTE' => '127.0.0.1:'.self::$production->port(), 'TUNNEL_LOCAL_PORT' => $port,
-            ],
-        });
-        if ($mode === 'tunnel') {
-            config(['database.connections.production.port' => 1]); // must not be used
-        }
-
-        return $port;
-    }
-
     private function access(): AccessSettings
     {
         return AccessSettings::fromConnection('production', ConnectionConfig::parse(config('database.connections.production')), env(...));
@@ -307,28 +286,5 @@ class DumpTest extends E2ETestCase
             PgCommands::restoreArgs($this->bin('pg_restore'), $file, $database),
             PgCommands::env($endpoint, $passFile->path(), false),
         );
-    }
-
-    /** @return list<string> "schema.table|rows" for every table and materialized view */
-    private function rowCounts(PgCluster $cluster, string $database): array
-    {
-        $query = $cluster->sql(<<<'SQL'
-            SELECT string_agg(format('SELECT %L, count(*) FROM %I.%I', nspname || '.' || relname, nspname, relname), ' UNION ALL ')
-            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE relkind IN ('r', 'p', 'm') AND nspname !~ '^pg_' AND nspname <> 'information_schema'
-            SQL, $database);
-        $counts = explode("\n", $cluster->sql($query, $database));
-        sort($counts);
-
-        return $counts;
-    }
-
-    /** @return list<string> */
-    private function schemas(PgCluster $cluster, string $database): array
-    {
-        return explode("\n", $cluster->sql(
-            "SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' ORDER BY nspname COLLATE \"C\"",
-            $database,
-        ));
     }
 }

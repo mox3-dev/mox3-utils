@@ -18,6 +18,8 @@ class SyncProductionPostgresGuardTest extends TestCase
             'driver' => 'pgsql', 'host' => 'pg.example.invalid', 'port' => 5432,
             'username' => 'u', 'password' => 'p', 'database' => $db,
         ];
+        // No clients, so no test here can connect to anything.
+        $app['config']->set('mox3-utils.postgres.bin_dir', '/nonexistent');
         $app['config']->set('database.default', 'pglocal');
         $app['config']->set('database.connections.pglocal', array_merge($pg('local_app'), ['host' => '127.0.0.1']));
         $app['config']->set('database.connections.pgprod', $pg('prod_app'));
@@ -96,14 +98,14 @@ class SyncProductionPostgresGuardTest extends TestCase
     public function test_url_only_postgres_source_takes_postgres_path(): void
     {
         $this->artisan('db:sync-production', ['--source-connection' => 'pgonlyurl', '--force' => true])
-            ->expectsOutputToContain('Postgres sync is not implemented yet')
+            ->expectsOutputToContain('No working psql')
             ->assertExitCode(1);
     }
 
-    public function test_url_postgres_source_dump_only_reaches_stub(): void
+    public function test_url_postgres_source_dump_only_takes_postgres_path(): void
     {
         $this->artisan('db:sync-production', ['--source-connection' => 'pgurl', '--dump-only' => true])
-            ->expectsOutputToContain('Postgres sync is not implemented yet')
+            ->expectsOutputToContain('No working psql')
             ->assertExitCode(1);
     }
 

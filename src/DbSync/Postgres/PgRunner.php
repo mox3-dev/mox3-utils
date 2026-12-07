@@ -98,7 +98,13 @@ final class PgRunner
         }
     }
 
-    private function throwIfInterrupted(): void
+    public function interrupted(): bool
+    {
+        return $this->interrupted;
+    }
+
+    /** @throws Interrupted */
+    public function throwIfInterrupted(): void
     {
         if ($this->interrupted && $this->shields === 0) {
             throw new Interrupted;
