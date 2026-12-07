@@ -33,6 +33,6 @@ WP_CLI::add_command('mox3 pull', static function (array $args, array $assoc): vo
         'name' => 'replace',
         'value' => ['name' => 'database', 'optional' => false],
         'optional' => true,
-        'description' => 'Replace this local database without asking. It has to be the name of the one the pull would replace. All other checks, the backup and the restore stay. An agent uses it only after the owner says yes to that one import.',
+        'description' => 'Replace this local database without asking. It has to be the name of the one the pull would replace. All other checks stay, and a failed import is still undone. A successful one is not: its backup is deleted. An agent uses it only after the owner says yes to that one import.',
     ]],
 ]);

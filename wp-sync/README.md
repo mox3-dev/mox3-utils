@@ -14,7 +14,7 @@ There is no push, and no option that skips a refusal.
 and only when it names the local database the pull would replace (`DB_NAME` in
 `wp-config.php`). It has to be typed for each pull: a wp-cli config file cannot set it.
 
-**Agents: this replaces the local database. Use `--replace` only after Steve says yes to
+**Agents: this replaces the local database, with no undo once it succeeds. Use `--replace` only after Steve says yes to
 that specific import. A yes to an earlier one does not count.**
 
 ## Set up this Mac, once
@@ -85,15 +85,24 @@ It cannot block:
 ## Backups and recovery
 
 Files are in `~/.local/share/mox3-wp-sync/<database>/`, readable only by you. They
-hold real customer data. The three newest backups stay; `--dump-only` files stay
-until you delete them.
+hold real customer data.
 
-Any failure or Ctrl-C after the backup puts the old database back. After a power cut
-or `kill -9` (which can also leave a `production-*` file to delete), or if that fails:
+**There is no undo for a successful pull.** Its backup is deleted once the new database
+is verified. If you may want the old database back, export it yourself first.
+
+Any failure or Ctrl-C before that puts the old database back and keeps the backup. A
+later success does not delete it. Each failure keeps its own backup and the two newest
+others.
+
+If the restore fails, or after a power cut or `kill -9`, the local database may be
+incomplete. The backup it needs has a `.needed` file next to it and is never deleted:
 
     wp --path=<site> db reset --yes && wp --path=<site> db import - < <backup file>
 
-Use `db import -`, with the dash.
+Use `db import -`, with the dash. Once the site works again, delete the backup, its
+`.needed` file and any `production-*` or `.partial` file left over.
+
+`--dump-only` files and old backups stay until you delete them.
 
 ## Logins
 

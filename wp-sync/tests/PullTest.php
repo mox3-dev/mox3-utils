@@ -95,34 +95,60 @@ final class PullTest extends WpSyncTestCase
         $this->assertEmpty(array_intersect(['session_tokens', '_application_passwords', 'wp_kit_token'], $meta));
 
         // Files.
-        $this->assertCount(1, $this->files('backup-*.sql'));
-        $this->assertSame([], [...$this->files('production*'), ...$this->files('*.partial')]);
-        $this->assertSame('0600', substr(sprintf('%o', fileperms($this->files('backup-*.sql')[0])), -4));
+        $this->assertSame([], [...$this->files('backup*'), ...$this->files('production*'), ...$this->files('*.partial')]);
+        $this->assertStringContainsString('only until the import succeeds', strstr($result['out'], '[y/N]', true), 'said before the question');
+        $after = substr($result['out'], strpos($result['out'], 'Backing up'));
+        $this->assertStringNotContainsString('backup-', $after, 'nothing points at the deleted file');
+        $this->assertStringContainsString('backup of the previous one was deleted', $after);
         $this->assertSame('0700', substr(sprintf('%o', fileperms($this->h->stateDir())), -4));
         $this->assertSame(200, $this->h->get_('/')['status']);
         $this->assertCount(3, $this->h->sshLog());
         $this->assertSame('', file_get_contents("{$this->h->dir}/mail.log"));
-
-        // The backup really is the old database.
-        $wp = ["{$this->h->dir}/bin/wp", "--path={$this->h->localPath()}"];
-        $this->assertWorks($this->h->spawn([...$wp, 'db', 'reset', '--yes']));
-        $this->assertWorks($this->h->spawn([...$wp, 'db', 'import', '-'], [], $this->files('backup-*.sql')[0]));
-        $this->assertUntouched();
     }
 
-    public function test_only_the_three_newest_backups_stay(): void
+    /** @param list<string> $days */
+    private function olderBackups(array $days): void
     {
         mkdir($this->h->stateDir(), 0700, true);
-        foreach (['20200101', '20200102', '20200103', '20200104'] as $day) {
-            touch($this->h->stateDir()."/backup-{$day}-000000.sql");
+        foreach ($days as $day) {
+            file_put_contents($this->h->stateDir()."/backup-{$day}-000000.sql", $day);
         }
+    }
+
+    public function test_a_success_leaves_older_backups_alone(): void
+    {
+        $this->olderBackups(['20200101', '20200102', '20200103', '20200104']);
+        $before = $this->files('*backup*');
         $this->h->localConfig(['structure_only' => []]);
         $this->h->flag('dump-sandbox');
         $this->assertWorks($this->h->pull());
-        $this->assertCount(3, $this->files('backup-*.sql'));
-        $this->assertStringContainsString('20200103', $this->files('backup-*.sql')[0]);
+        $this->assertSame($before, $this->files('*backup*'));
         $this->assertSame(['1'], $this->h->column('site_local', 'SELECT COUNT(*) FROM wp_logs'));
         $this->assertCount(2, $this->h->sshLog());
+    }
+
+    public function test_a_backup_that_cannot_be_deleted_is_only_a_warning(): void
+    {
+        // Locked by the Finder's flag once the new data is in.
+        $this->h->muPlugin('if (get_option("kitten")) { exec("/usr/bin/chflags uchg ".escapeshellarg(glob("'.$this->h->stateDir().'/backup-*.sql")[0])); }');
+        $result = $this->h->pull();
+        $left = $this->files('backup-*.sql');
+        Harness::exec(['/usr/bin/chflags', '-R', 'nouchg', $this->h->stateDir()]);
+
+        $this->assertWorks($result);
+        $this->assertCount(1, $left);
+        $this->assertStringContainsString("Warning: could not delete the backup {$left[0]}", $result['out']);
+        $this->assertSame('Production title', $this->option('blogname'));
+        $this->assertSame([], $this->files('*.needed'));
+    }
+
+    /** At every step between replacing and the end of verification, the backup is there. */
+    public function test_the_backup_outlives_every_step_on_the_new_data(): void
+    {
+        $this->h->muPlugin('if (get_option("kitten")) { file_put_contents("'.$this->h->dir.'/flags/seen", count(glob("'.$this->h->stateDir().'/backup-*.sql*")), FILE_APPEND); }');
+        $this->assertWorks($this->h->pull());
+        $this->assertMatchesRegularExpression('/\A2{17,}\z/', file_get_contents("{$this->h->dir}/flags/seen"), 'the file and its mark, at 16 replacements and the check');
+        $this->assertSame([], $this->files('backup*'));
     }
 
     public function test_dump_only_keeps_the_file_and_changes_nothing(): void
@@ -234,12 +260,8 @@ final class PullTest extends WpSyncTestCase
             $this->assertStringContainsString($line, $result['out']);
         }
         $this->assertStringNotContainsString('[y/N]', $result['out']);
-
-        [$backup] = $this->files('backup-*.sql');
-        $wp = ["{$this->h->dir}/bin/wp", "--path={$this->h->localPath()}"];
-        $this->assertWorks($this->h->spawn([...$wp, 'db', 'reset', '--yes']));
-        $this->assertWorks($this->h->spawn([...$wp, 'db', 'import', '-'], [], $backup));
-        $this->assertUntouched();
+        $this->assertStringContainsString('only until the import succeeds', strstr($result['out'], 'Backing up', true));
+        $this->assertSame([], $this->files('backup*'));
     }
 
     /** @return array<string, array{0: list<string>, 1: string}> */
@@ -376,6 +398,36 @@ final class PullTest extends WpSyncTestCase
         $this->assertStringContainsString('was restored from its backup', $result['out'].$result['err']);
         $this->assertUntouched();
         $this->assertCount(1, $this->files('*.sql'), 'the backup stays');
+        $this->assertSame('0600', substr(sprintf('%o', fileperms($this->files('*.sql')[0])), -4));
+        $this->assertSame([], $this->files('*.needed'));
+
+        // It really is the old database.
+        $wp = ["{$this->h->dir}/bin/wp", "--path={$this->h->localPath()}"];
+        $this->assertWorks($this->h->spawn([...$wp, 'db', 'reset', '--yes']));
+        $this->assertWorks($this->h->spawn([...$wp, 'db', 'import', '-'], [], $this->files('*.sql')[0]));
+        $this->assertUntouched();
+    }
+
+    public function test_a_failure_before_replacing_keeps_the_backup(): void
+    {
+        // The second check fails: the safety file is gone once there is a backup.
+        $this->h->muPlugin('if (glob("'.$this->h->stateDir().'/backup-*.sql")) { remove_all_filters("pre_http_request"); }');
+        $this->assertFails($this->h->pull(), 'safety file is not active (http)');
+        $this->assertCount(1, $this->files('backup-*.sql'));
+        $this->assertSame([], $this->files('*.needed'));
+        $this->assertUntouched();
+    }
+
+    public function test_failures_leave_three_backups_and_every_one_still_needed(): void
+    {
+        $this->olderBackups(['20200101', '20200102', '20200103', '20200104', '20990101']);
+        // What a failed restore or a power cut leaves.
+        touch($this->h->stateDir().'/backup-20200101-000000.sql.needed');
+        $this->h->flag('dump-extra', "THIS IS NOT SQL;\n");
+        $this->assertFails($this->h->pull(), 'was restored from its backup');
+
+        $names = array_map(fn (string $file): string => substr(basename($file), 7, 8), $this->files('backup-*.sql'));
+        $this->assertSame(['20200101', '20200104', gmdate('Y').substr($names[2] ?? '', 4), '20990101'], $names);
     }
 
     public static function signals(): array
@@ -417,6 +469,8 @@ final class PullTest extends WpSyncTestCase
         $text = stream_get_contents($out);
         $this->assertStringContainsString($signal === SIGUSR1 ? 'Restoring' : 'was restored from its backup', $text);
         $this->assertSame([], $this->files('production*'));
+        $this->assertCount(1, $this->files('backup-*.sql'));
+        $this->assertSame([], $this->files('*.needed'));
         $this->assertLessThan(30, microtime(true) - $start);
         $this->assertUntouched();
     }
@@ -429,6 +483,7 @@ final class PullTest extends WpSyncTestCase
         $this->assertFails($result, 'THE RESTORE FAILED');
         [$backup] = $this->files('backup-*.sql');
         $this->assertStringContainsString($backup, $text);
+        $this->assertFileExists("{$backup}.needed");
         $this->assertMatchesRegularExpression('/(wp --path=.* db reset --yes && wp .* db import - < \'[^\']+\')/', $result['out']);
 
         // The printed command works.
