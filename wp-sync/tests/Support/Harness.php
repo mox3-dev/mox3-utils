@@ -25,6 +25,9 @@ final class Harness
 
     public int $port;
 
+    /** A second web server that stands in for the outside world. */
+    public int $outsidePort;
+
     /** @var list<resource> */
     private array $processes = [];
 
@@ -38,6 +41,10 @@ final class Harness
             if (self::which($program) === null) {
                 return "{$program} is not installed";
             }
+        }
+
+        if (! is_executable('/usr/bin/expect')) {
+            return 'expect is not installed';
         }
 
         return self::tarball() === null ? 'no WordPress in the wp-cli cache' : null;
@@ -300,7 +307,7 @@ final class Harness
         $mysqld = self::which('mysqld');
         self::exec([$mysqld, '--no-defaults', '--initialize-insecure', "--datadir={$this->dir}/data", "--log-error={$this->dir}/init.log"]);
         $this->processes[] = proc_open(
-            [$mysqld, '--no-defaults', "--datadir={$this->dir}/data", "--socket={$this->socket}", '--skip-networking', '--mysqlx=OFF', "--pid-file={$this->dir}/pid", "--log-error={$this->dir}/mysql.log", '--skip-log-bin', '--innodb-flush-log-at-trx-commit=0'],
+            [$mysqld, '--no-defaults', "--datadir={$this->dir}/data", "--socket={$this->socket}", '--skip-networking', '--mysqlx=OFF', "--pid-file={$this->dir}/pid", "--log-error={$this->dir}/mysql.log", '--innodb-flush-log-at-trx-commit=0'],
             [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes
         );
         for ($i = 0; ; $i++) {
@@ -348,7 +355,7 @@ final class Harness
                 *"db export"*)
                     [ -f "$H/flags/dump-notice" ] && echo "PHP Notice: something"
                     [ -f "$H/flags/dump-sandbox" ] && printf '/*M!999999\\- enable the sandbox mode */ \n'
-                    if [ -f "$H/flags/dump-cut" ]; then sh -c "$*" | head -c 60000; exit 0; fi
+                    if [ -f "$H/flags/dump-cut" ]; then sh -c "$*" | head -c 15000; exit 0; fi
                     if [ -f "$H/flags/dump-extra" ]; then sh -c "$*" | perl -pe 'BEGIN { local $/; open F, "<", "$ENV{H}/flags/dump-extra"; $x = <F> } print $x if /^-- Dump completed/'; exit 0; fi
                     ;;
             esac
@@ -409,15 +416,22 @@ final class Harness
             [PHP_BINARY, '-d', 'error_reporting=24575', '-d', 'opcache.enable=0', '-d', 'sendmail_path='.$this->dir.'/bin/sendmail', '-S', "127.0.0.1:{$this->port}", '-t', $this->localPath(), "{$this->dir}/router.php"],
             [['file', '/dev/null', 'r'], ['file', "{$this->dir}/web.log", 'w'], ['file', "{$this->dir}/web.log", 'a']], $pipes, $this->dir, $this->env()
         );
-        for ($i = 0; $i < 100 && ! @fsockopen('127.0.0.1', $this->port); $i++) {
-            usleep(50000);
+        $this->outsidePort = self::freePort();
+        $this->processes[] = proc_open(
+            [PHP_BINARY, '-S', "127.0.0.1:{$this->outsidePort}", '-t', "{$this->dir}/core"],
+            [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes, $this->dir, $this->env()
+        );
+        foreach ([$this->port, $this->outsidePort] as $port) {
+            for ($i = 0; $i < 100 && ! @fsockopen('127.0.0.1', $port); $i++) {
+                usleep(50000);
+            }
         }
     }
 
     private function snapshot(string $name): string
     {
         $file = "{$this->dir}/{$name}.base";
-        $result = $this->spawn([self::which('mysqldump'), '--no-defaults', '-umox3test', "-S{$this->socket}", '--hex-blob', "--result-file={$file}", $name]);
+        $result = $this->spawn([self::which('mysqldump'), '--no-defaults', '-umox3test', "-S{$this->socket}", '--hex-blob', '--set-gtid-purged=OFF', "--result-file={$file}", $name]);
         if ($result['code'] !== 0) {
             throw new RuntimeException($result['err']);
         }

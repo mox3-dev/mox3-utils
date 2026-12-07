@@ -13,11 +13,11 @@ final class SafetyTest extends WpSyncTestCase
     /** Reports what gets out, by web (?mox3test) or by `wp eval`. */
     private function report(): string
     {
-        $port = $this->h->port;
+        $port = $this->h->outsidePort;
 
         return <<<PHP
             function mox3_report() {
-                // An outside name that this curl handle resolves to our own web server.
+                // An outside name that this curl handle resolves to a listener on this machine.
                 \$c = curl_init('http://outside.invalid:{$port}/license.txt');
                 curl_setopt_array(\$c, [CURLOPT_RETURNTRANSFER => 1, CURLOPT_TIMEOUT => 2, CURLOPT_RESOLVE => ['outside.invalid:{$port}:127.0.0.1']]);
                 \$curl = curl_exec(\$c);
@@ -31,7 +31,7 @@ final class SafetyTest extends WpSyncTestCase
                     'pre' => apply_filters('pre_wp_mail', null, ['subject' => 'x']),
                     'http' => is_wp_error(\$http) ? \$http->get_error_code() : 'sent',
                     'curl' => is_string(\$curl) && str_contains(\$curl, 'WordPress'),
-                    'curl_local' => function_exists('curl_exec') && PHP_SAPI === 'cli' ? str_contains((string) curl_exec(\$l), 'WordPress') : null,
+                    'curl_local' => str_contains((string) curl_exec(\$l), 'WordPress'),
                     'cron' => count(wp_get_ready_cron_jobs()),
                     'as' => apply_filters('action_scheduler_queue_runner_concurrent_batches', 1),
                     'env' => getenv('https_proxy'),
@@ -39,7 +39,6 @@ final class SafetyTest extends WpSyncTestCase
                     'mail_fn' => basename((new ReflectionFunction('wp_mail'))->getFileName()),
                 ]);
             }
-            // php -S has one worker, so by web the curl probe proves something only through getenv().
             add_action('init', function () { if (isset(\$_GET['mox3test'])) { echo 'REPORT'.mox3_report(); exit; } });
             add_action('mox3_test_job', function () { touch('{$this->h->dir}/flags/job-ran'); });
             if (defined('WP_CLI')) { WP_CLI::add_command('action-scheduler run', function () { touch('{$this->h->dir}/flags/as-ran'); }); }
@@ -70,23 +69,23 @@ final class SafetyTest extends WpSyncTestCase
             $this->assertFalse($report['pre'], $side);
             $this->assertSame('mox3_blocked', $report['http'], $side);
             $this->assertFalse($report['curl'], $side);
+            $this->assertTrue($report['curl_local'], "{$side}: local addresses still work");
             $this->assertSame(0, $report['cron'], $side);
             $this->assertSame(0, $report['as'], $side);
             $this->assertSame('safety.php', $report['mail_fn'], $side);
         }
         $this->assertSame('', file_get_contents("{$this->h->dir}/mail.log"));
-        $this->assertTrue($this->reports()['cli']['curl_local'], 'local addresses still work');
     }
 
     /** The same probes with the block off: proof that the tests above can fail. */
     public function test_without_it_mail_curl_and_cron_do_get_out(): void
     {
         $this->h->localConfig([], 'local', false);
-        $cli = $this->reports()['cli'];
-
-        $this->assertTrue($cli['mail']);
-        $this->assertTrue($cli['curl']);
-        $this->assertGreaterThan(0, $cli['cron']);
+        foreach ($this->reports() as $side => $report) {
+            $this->assertTrue($report['mail'], $side);
+            $this->assertTrue($report['curl'], $side);
+            $this->assertGreaterThan(0, $report['cron'], $side);
+        }
         $this->assertStringContainsString('body text', (string) file_get_contents("{$this->h->dir}/mail.log"));
     }
 

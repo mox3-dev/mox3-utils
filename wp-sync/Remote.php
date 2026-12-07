@@ -46,10 +46,14 @@ final class Remote
         $this->export($file, $exclude ? ['--exclude_tables='.implode(',', $exclude)] : []);
     }
 
-    /** @param list<string> $tables */
+    /**
+     * No rows: wp-cli turns --no-data into an option mysqldump does not know.
+     *
+     * @param  list<string>  $tables
+     */
     public function dumpStructure(string $file, array $tables): void
     {
-        $this->export($file, ['--no-data', '--tables='.implode(',', $tables)]);
+        $this->export($file, ['--where=false', '--tables='.implode(',', $tables)]);
     }
 
     /** @param list<string> $options */

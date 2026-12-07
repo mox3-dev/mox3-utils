@@ -13,8 +13,9 @@ final class Dump
     /**
      * @param  list<string>  $tables  tables it must create
      * @param  bool  $foreign  from another server: also refuse statements that act outside this database
+     * @param  bool  $rows  whether it may hold rows
      */
-    public static function check(string $file, string $name, array $tables, bool $foreign): void
+    public static function check(string $file, string $name, array $tables, bool $foreign, bool $rows = true): void
     {
         $handle = fopen($file, 'r');
         $first = $last = null;
@@ -31,8 +32,12 @@ final class Dump
             if (preg_match('/\ACREATE TABLE (?:IF NOT EXISTS )?`([^`]+)`/', $line, $match)) {
                 unset($missing[$match[1]]);
             }
+            if (! $rows && preg_match('/\A(INSERT|REPLACE)\s/', $line)) {
+                fclose($handle);
+                throw new RuntimeException("The {$name} holds rows.");
+            }
             // Rows cannot trip this: mysqldump writes line breaks in data as \n.
-            if ($foreign && preg_match('#\A\s*(?:/\*!\d+\s*)?(?:USE\s|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|SET\s+(?:@@)?GLOBAL\b|SET\s+PERSIST|GRANT\s|\\\\|source\s|system\s)#i', $line, $match)) {
+            if ($foreign && preg_match('#\A\s*(?:/\*!\d+\s*)?(?:USE\s|(?:CREATE|DROP|ALTER)\s+(?:DATABASE|SCHEMA)\b|SET\s+(?:@@)?GLOBAL\b(?!\.GTID_PURGED)|SET\s+PERSIST|GRANT\s|\\\\|source\s|system\s)#i', $line, $match)) {
                 fclose($handle);
                 throw new RuntimeException("The {$name} contains a statement that reaches outside its own database: ".trim($match[0]));
             }
@@ -50,17 +55,33 @@ final class Dump
         }
     }
 
-    /** @param resource $out */
+    /**
+     * Copies a dump, leaving out what the local server would reject: MariaDB's
+     * first line, and the GTID history of the server it came from.
+     *
+     * @param  resource  $out
+     */
     public static function append($out, string $file): void
     {
         $handle = fopen($file, 'r');
-        $line = fgets($handle);
-        if ($line !== false && ! preg_match(self::SANDBOX, $line)) {
-            rewind($handle);
+        $first = true;
+        $skipping = false;
+        while (($line = fgets($handle)) !== false) {
+            if ($skipping || str_starts_with($line, 'SET @@GLOBAL.GTID_PURGED')) {
+                $skipping = ! str_ends_with(rtrim($line), ';');
+            } elseif (! $first || ! preg_match(self::SANDBOX, $line)) {
+                self::write($out, $line);
+            }
+            $first = false;
         }
-        $ok = stream_copy_to_stream($handle, $out) !== false && fwrite($out, "\n") === 1;
         fclose($handle);
-        if (! $ok) {
+        self::write($out, "\n");
+    }
+
+    /** @param resource $out */
+    private static function write($out, string $data): void
+    {
+        if (fwrite($out, $data) !== strlen($data)) {
             throw new RuntimeException('Could not write the dump file.');
         }
     }

@@ -299,7 +299,7 @@ final class Sync
         Dump::check($parts[0], 'production dump', $core, true);
         if ($empty) {
             $remote->dumpStructure($parts[1], $empty);
-            Dump::check($parts[1], 'production table structure dump', $empty, true);
+            Dump::check($parts[1], 'production table structure dump', $empty, true, false);
         }
 
         $out = Shell::create($parts[2]);
@@ -330,7 +330,9 @@ final class Sync
     {
         $this->say('Backing up the local database...');
         $this->temporary[] = "{$file}.partial";
-        $this->wpOrFail(['db', 'export', '-', '--single-transaction', '--routines', '--events', '--hex-blob'], 'The local backup', null, "{$file}.partial");
+        // MySQL 26 keeps GTIDs by default, and a dump holding them cannot be loaded
+        // back into the server it came from.
+        $this->wpOrFail(['db', 'export', '-', '--single-transaction', '--routines', '--events', '--hex-blob', '--set-gtid-purged=OFF'], 'The local backup', null, "{$file}.partial");
         Dump::check("{$file}.partial", 'local backup', array_map(static fn (string $name): string => $prefix.$name, self::CORE), false);
         rename("{$file}.partial", $file);
     }

@@ -253,11 +253,9 @@ Run `php artisan config:clear` if the config is cached.
   a `Log tables: trimmed to last N days` summary row; the resulting dump imports and
   the trimmed tables hold only rows within the window.
 
-## WordPress / non-Laravel: `sync-db.sh`
+## WordPress
 
-A framework-agnostic bash script driven by a `.db-sync.conf` file. See the script
-header for configuration. (Note: `sync-db.sh` and `.db-sync.conf.example` are being
-restored separately.)
+See [`wp mox3 pull`](../wp-sync/README.md).
 
 ## License
 
