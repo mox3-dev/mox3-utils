@@ -203,13 +203,14 @@ final class PostgresSync
             $admin->checkLogin($staging, PgEndpoint::fromAccess($target));
 
             DB::purge($targetName);
-            // The last chance to stop: the swap itself runs to its end.
-            $this->runner->throwIfInterrupted();
             // Again: a tunnel may have opened on the target's port since the start.
             $tunnel = LocalGuard::tunnelProblem($target);
             if ($tunnel !== null) {
                 throw new \RuntimeException($tunnel);
             }
+            // The last chance to stop: the swap itself runs to its end. After the check, because Ctrl-C
+            // also ends the lsof it runs, which looks like no tunnel.
+            $this->runner->throwIfInterrupted();
             $admin->swap($staging);
         } catch (SwapUnknown $e) {
             throw $e;
