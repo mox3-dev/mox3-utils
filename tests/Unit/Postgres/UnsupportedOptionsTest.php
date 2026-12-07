@@ -3,6 +3,7 @@
 namespace Mox3\Utils\Tests\Unit\Postgres;
 
 use Mox3\Utils\DbSync\Postgres\UnsupportedOptions;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class UnsupportedOptionsTest extends TestCase
@@ -12,7 +13,7 @@ class UnsupportedOptionsTest extends TestCase
         $this->assertSame([], UnsupportedOptions::problems(['dump-only' => true, 'data-only' => true, 'databases' => [], 'trim-table' => []], false));
     }
 
-    /** @dataProvider refused */
+    #[DataProvider('refused')]
     public function test_each_refused_option_is_named(array $options, bool $logDays, string $name): void
     {
         $problems = UnsupportedOptions::problems($options, $logDays);

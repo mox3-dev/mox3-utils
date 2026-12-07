@@ -4,6 +4,7 @@ namespace Mox3\Utils\Tests\Feature;
 
 use Mox3\Utils\Mox3UtilsServiceProvider;
 use Orchestra\Testbench\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 class SyncProductionPostgresGuardTest extends TestCase
 {
@@ -35,7 +36,7 @@ class SyncProductionPostgresGuardTest extends TestCase
         $app['config']->set('database.connections.sqlite2', ['driver' => 'sqlite', 'database' => ':memory:']);
     }
 
-    /** @dataProvider refusedOptions */
+    #[DataProvider('refusedOptions')]
     public function test_refused_option_exits_one_naming_it(array $args, string $name): void
     {
         $this->artisan('db:sync-production', ['--source-connection' => 'pgprod'] + $args)

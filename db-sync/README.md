@@ -1,10 +1,11 @@
 # Database Sync Utility
 
-Two ways to pull a remote MySQL database down to local (and, for Laravel, push it
-to a remote target):
+Two ways to pull a remote database down to local (and, for Laravel with MySQL, push
+it to a remote target):
 
 - **Laravel projects** — the `db:sync-production` Artisan command, shipped by the
-  `mox3-dev/mox3-utils` Composer package.
+  `mox3-dev/mox3-utils` Composer package. It works with MySQL and with Postgres (see
+  "Postgres" below). The rest of the Laravel section describes MySQL.
 - **WordPress / non-Laravel projects** — the `sync-db.sh` bash script (config-file driven).
 
 ## Laravel: `db:sync-production` (Composer package)
@@ -304,6 +305,184 @@ Run `php artisan config:clear` if the config is cached.
 - `--trim-logs` prints a `trimming <table> (last N days)` line per trimmed table and
   a `Log tables: trimmed to last N days` summary row; the resulting dump imports and
   the trimmed tables hold only rows within the window.
+
+## Postgres
+
+`db:sync-production` also syncs Postgres. The driver of the `--source-connection`
+(`production` by default) decides which path runs. The Postgres path only ever
+imports into the local default connection.
+
+### Install
+
+Released as v0.5.0:
+
+```bash
+composer require mox3-dev/mox3-utils:^0.5
+```
+
+Needs Postgres 14 or newer.
+
+### Configure
+
+```php
+// config/database.php
+'production' => [
+    'driver' => 'pgsql',
+    'host' => env('PRODUCTION_DB_HOST', '127.0.0.1'),
+    'port' => env('PRODUCTION_DB_PORT', '5432'),
+    'database' => env('PRODUCTION_DB_DATABASE'),
+    'username' => env('PRODUCTION_DB_USERNAME'),
+    'password' => env('PRODUCTION_DB_PASSWORD'),
+    'sslmode' => env('PRODUCTION_DB_SSLMODE', 'prefer'),
+],
+```
+
+The default connection (`DB_CONNECTION`) must be a `pgsql` connection too. Run
+`php artisan config:clear` if the config is cached; the command refuses to run
+otherwise.
+
+### Access modes
+
+Same `<CONN>_ACCESS` switch as MySQL. Use the direct host of the database, never a
+connection pooler (the sync needs a read-only session, which a pooler may not give).
+
+**ssh, Postgres on the server's own 127.0.0.1 (the usual production setup):**
+```env
+PRODUCTION_ACCESS=ssh
+PRODUCTION_SSH=forge@your-server-ip
+PRODUCTION_DB_HOST=127.0.0.1
+PRODUCTION_DB_DATABASE=your_db
+PRODUCTION_DB_USERNAME=your_db_user
+PRODUCTION_DB_PASSWORD=your_db_pass
+```
+The server needs `psql`, `pg_dump`, `bash` and `base64`. Everything, the password
+included, goes over ssh stdin; nothing is on a command line.
+
+**tunnel:**
+```env
+PRODUCTION_ACCESS=tunnel
+PRODUCTION_TUNNEL_SSH=bastion-user@host
+PRODUCTION_TUNNEL_REMOTE=db.internal:5432
+PRODUCTION_TUNNEL_LOCAL_PORT=15432
+```
+
+**direct (default):** local `pg_dump` straight at host and port.
+
+### Production login
+
+Create a login that can read everything and change nothing:
+
+```sql
+CREATE ROLE dump_ro LOGIN BYPASSRLS PASSWORD '...';
+GRANT pg_read_all_data TO dump_ro;
+```
+
+`pg_read_all_data` does not bypass row level security, and `BYPASSRLS` is not
+inherited through role membership, so the login needs the attribute itself.
+Granting it takes a superuser. Without it, a table with row level security would
+dump only the rows the login can see, so the sync refuses before dumping (`--dump-only`
+too) and names the tables. A superuser login, or the owner of the tables (not
+enough where `FORCE ROW LEVEL SECURITY` is set), also works.
+
+### Local setup
+
+The import needs a local superuser to create, rename and drop databases. Set it in
+`.env`; it falls back to the default connection's own login:
+
+```env
+DB_SYNC_ADMIN_USERNAME=postgres
+DB_SYNC_ADMIN_PASSWORD=secret
+DB_SYNC_MAINTENANCE_DATABASE=postgres
+DB_SYNC_PG_BIN_DIR=/opt/homebrew/opt/postgresql@18/bin
+```
+
+These map to `mox3-utils.postgres.admin_username`, `admin_password`,
+`maintenance_database` (default `postgres`) and `bin_dir` (default: search the
+PATH and the usual install folders). Host and port are always the default
+connection's. A published `config/mox3-utils.php` must contain the `postgres` block
+for the env names to apply; copy it from the package config.
+
+The roles the source database uses (owners, grantees, policy roles) must exist
+locally. If they do not, the command refuses and prints the `CREATE ROLE` SQL. Run
+it as a local superuser, set passwords, and sync again.
+
+A Docker or Sail Postgres server counts as local only if its host name or the
+address it answers on is listed in the top-level `mox3-utils.local_hosts` (not under
+`postgres`). Loopback and sockets are always local.
+
+### What it checks
+
+Before it touches anything it checks: the app is not in production; the default
+connection is a local server reached directly; target and source are not the same
+cluster (compared by system identifier, so a source at 127.0.0.1 over ssh is fine
+even when the local server has the same host, port and database name); the target
+is not `postgres`, `template0`, `template1` or the maintenance database; versions;
+the source login can read every table, sequence and large object, and row level
+security hides nothing from it; the local roles and extensions exist; the local
+database has no prepared transactions, logical slots or subscriptions. Warnings:
+role attribute or membership differences, foreign servers (the local copy could
+reach what they point to, production included) and `pg_cron` (the local copy could
+run the jobs).
+
+### How the swap works
+
+The dump goes to `storage/app/exports/<db>_<date>.dump` (custom format, mode 0600),
+is read back whole to prove it is complete, and is restored with `pg_restore` into a
+new database `mox3sync_<id>_new` on the local server. The restored copy is then
+compared with what the source listed (schemas, tables, functions, grants, policies,
+triggers, constraints, extensions) and the app login must be able to connect to
+it. Only then do two renames in one transaction put it in place of the live
+database, and the old one is dropped. If anything fails before the swap, the live
+database is untouched and the staging copy is dropped. The dump is deleted after a
+successful import unless `--keep-dump`. During the swap both copies exist, so the
+local disk needs about twice the database size. Sessions connected to the local
+database are ended right before the swap (the confirmation lists them); if some
+keep reconnecting and the swap cannot get the lock, nothing changes.
+
+### Options
+
+| Option | Postgres |
+| --- | --- |
+| `--source-connection=` | works; default `production` |
+| `--dump-only` | works; writes the `.dump` file and keeps it |
+| `--backup` | works; backs up the local database first (needs a superuser) |
+| `--keep-dump` | works |
+| `--data-only` | `--dump-only` only; a data-only file cannot rebuild a database |
+| `--force` | works; skips the question, never the safety checks |
+| `--target-connection=` | refused; the target is always `database.default` |
+| `--push-remote` | refused |
+| `--databases=` | refused |
+| `--strip-foreign-keys` | refused; a MySQL-only workaround |
+| `--trim-logs`, `--trim-table=`, `--log-days=` | refused; pg_dump has no row filter |
+| `--read-only-source` | refused; the source session is always read-only |
+
+`read_only_source` in the config is ignored for Postgres. `trim_tables` and
+`push_remote_targets` do not apply.
+
+### Versions and limits
+
+- Source major version must be the local major or older. The local `psql`,
+  `pg_dump` and `pg_restore` must be the local server's major version. Over ssh, the
+  server's `pg_dump` must be between the source's version and the local one.
+- A second local Postgres made by a physical backup of production has production's
+  system identifier and is refused as the same cluster.
+- A materialized view whose owner is subject to row level security fails the
+  restore. The live database is untouched; fix the owner or the view on the source.
+- Tablespaces are not restored. Foreign servers and `pg_cron` jobs come along and
+  only warn.
+- Tested on Postgres 18 only.
+
+### End-to-end tests
+
+The default `phpunit` run skips the E2E suite. It starts throwaway clusters with
+`initdb` in a temp directory (127.0.0.1 only, deleted afterward) and never connects
+to an existing server. It needs the Postgres 14+ binaries on the PATH
+(`initdb`, `postgres`, `pg_ctl`, `psql`, `pg_dump`, `pg_restore`), or
+`MOX3_PG_BIN=/path/to/bin`:
+
+```bash
+MOX3_PG_E2E=1 vendor/bin/phpunit tests/E2E
+```
 
 ## WordPress / non-Laravel: `sync-db.sh`
 
