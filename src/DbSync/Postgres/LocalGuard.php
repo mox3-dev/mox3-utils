@@ -6,6 +6,8 @@ use Mox3\Utils\DbSync\AccessSettings;
 use Mox3\Utils\DbSync\LocalListener;
 use Mox3\Utils\DbSync\SyncGuard;
 use Symfony\Component\Process\ExecutableFinder;
+use Symfony\Component\Process\Process;
+use Throwable;
 
 /**
  * Decides whether a Postgres database may be replaced. Judges the TARGET only;
@@ -48,32 +50,67 @@ final class LocalGuard
     }
 
     /**
-     * Why the program listening on the target's port may lead to another server, or null.
+     * Why the program listening on the target's port may lead to another server, or null. Unlike
+     * LocalListener::tunnelOn(), a port that cannot be checked is a problem.
      *
      * @param  ?string  $lsof  path of lsof, '' for not installed; null looks for it
      */
     public static function tunnelProblem(AccessSettings $target, ?string $lsof = null): ?string
     {
-        $lsof ??= (string) (new ExecutableFinder)->find('lsof', '', ['/usr/sbin', '/usr/bin', '/sbin']);
         $host = $target->effectiveHost();
         $port = $target->effectivePort();
 
         // To libpq localhost is TCP, on either loopback.
-        foreach (strcasecmp($host, 'localhost') === 0 ? ['127.0.0.1', '::1'] : [$host] as $address) {
-            if (! LocalListener::isHere($address)) {
-                continue;
-            }
-            // LocalListener finds nothing without lsof, which would pass for "no tunnel".
-            if ($lsof === '') {
-                return "Refusing to import: lsof is not installed, so the sync cannot tell whether {$host}:{$port} is a tunnel to another server.";
-            }
-            $tunnel = LocalListener::tunnelOn($address, $port);
+        $addresses = array_filter(strcasecmp($host, 'localhost') === 0 ? ['127.0.0.1', '::1'] : [$host], LocalListener::isHere(...));
+        if ($addresses === []) {
+            return null;
+        }
+
+        $lsof ??= (string) (new ExecutableFinder)->find('lsof', '', ['/usr/sbin', '/usr/bin', '/sbin']);
+        if ($lsof === '') {
+            return "Refusing to import: lsof is not installed, so the sync cannot tell whether {$host}:{$port} is a tunnel to another server. Install lsof.";
+        }
+        $listeners = self::listeners($lsof, $port);
+        if ($listeners === null) {
+            return "Refusing to import: lsof failed, so the sync cannot tell whether {$host}:{$port} is a tunnel to another server.";
+        }
+
+        foreach ($addresses as $address) {
+            $tunnel = LocalListener::findTunnel($address, $listeners, self::commandLine(...));
             if ($tunnel !== null) {
                 return "Refusing to import: {$tunnel} is listening on {$host}:{$port}, so the target may be a database on another server. Close it, or point the default connection at Postgres on this machine.";
             }
         }
 
         return null;
+    }
+
+    /** What listens on a port, as lsof -Fpcn tells it. Null: lsof could not say. */
+    private static function listeners(string $lsof, int $port): ?string
+    {
+        try {
+            $process = new Process([$lsof, '-nPw', "-iTCP:{$port}", '-sTCP:LISTEN', '-Fpcn'], timeout: 5);
+            $process->run();
+        } catch (Throwable) {
+            return null;
+        }
+
+        // Exit 1 is also how lsof says that nothing listens; then it prints nothing.
+        $nothing = $process->getExitCode() === 1 && trim($process->getOutput().$process->getErrorOutput()) === '';
+
+        return $process->isSuccessful() || $nothing ? $process->getOutput() : null;
+    }
+
+    private static function commandLine(int $pid): string
+    {
+        try {
+            $process = new Process(['ps', '-ww', '-o', 'args=', '-p', (string) $pid], timeout: 5);
+            $process->run();
+
+            return $process->getOutput();
+        } catch (Throwable) {
+            return ''; // lsof's own name for the process still counts
+        }
     }
 
     /**

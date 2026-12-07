@@ -208,4 +208,40 @@ class LocalGuardTest extends TestCase
             $this->assertNull(LocalGuard::tunnelProblem($this->target($host), ''), $host);
         }
     }
+
+    /** @return array<string, array{0: string, 1: string}> a fake lsof, what the guard says ('' for nothing) */
+    public static function lsofAnswers(): array
+    {
+        return [
+            'a tunnel' => ["printf 'p99999999\\ncssh\\nf5\\nn127.0.0.1:5432\\n'", 'ssh (process 99999999) is listening'],
+            'a server' => ["printf 'p99999999\\ncpostgres\\nf5\\nn127.0.0.1:5432\\n'", ''],
+            'nothing listens' => ['exit 1', ''],
+            'an error' => ['echo "lsof: no" >&2; exit 1', 'lsof failed'],
+            'another exit code' => ['exit 2', 'lsof failed'],
+            'part of an answer' => ["printf 'p1\\ncpostgres\\n'; exit 1", 'lsof failed'],
+            'killed' => ['kill -9 $$', 'lsof failed'],
+            'too slow' => ['exec sleep 20', 'lsof failed'],
+        ];
+    }
+
+    #[DataProvider('lsofAnswers')]
+    public function test_only_an_answer_from_lsof_passes(string $script, string $message): void
+    {
+        $lsof = sys_get_temp_dir().'/mox3_lsof_'.bin2hex(random_bytes(4));
+        file_put_contents($lsof, "#!/bin/sh\n{$script}\n");
+        chmod($lsof, 0700);
+
+        try {
+            $problem = (string) LocalGuard::tunnelProblem($this->target(), $lsof);
+        } finally {
+            unlink($lsof);
+        }
+
+        $message === '' ? $this->assertSame('', $problem) : $this->assertStringContainsString($message, $problem);
+    }
+
+    public function test_an_lsof_that_cannot_start_is_refused(): void
+    {
+        $this->assertStringContainsString('lsof failed', (string) LocalGuard::tunnelProblem($this->target(), '/nonexistent/lsof'));
+    }
 }

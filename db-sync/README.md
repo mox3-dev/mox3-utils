@@ -469,7 +469,8 @@ keep reconnecting and the swap cannot get the lock, nothing changes.
 - Never forward a local port or socket to another server and use it as the default
   connection. Before connecting, and again right before the swap, the import refuses
   if a known tunnel or proxy (ssh, cloud-sql-proxy, kubectl and the like) is listening
-  on the target's port. It needs `lsof` for that and refuses without it. It also
+  on the target's port. For a TCP target on this machine it
+  needs `lsof` for that, and refuses if `lsof` is missing or fails. It also
   refuses the source's own cluster and a server whose address is not local. It cannot
   see a forwarded socket, another user's tunnel, or a forwarder it does not know.
 - A materialized view whose owner is subject to row level security fails the

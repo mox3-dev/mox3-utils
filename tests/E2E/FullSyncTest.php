@@ -380,7 +380,9 @@ class FullSyncTest extends E2ETestCase
         $this->assertMatchesRegularExpression('/Refusing to import: ssh \(process \d+\)/', $output);
         $this->assertFileDoesNotExist($seen, 'A client connected before the refusal.');
 
-        // A dump writes to no database, so the target does not matter.
+        $this->assertSame(0, $this->sync(['--dump-only' => true])[0]);
+        // Nor does a dump contact the target: here nothing listens.
+        config(['database.connections.local.port' => PgCluster::freePort()]);
         $this->assertSame(0, $this->sync(['--dump-only' => true])[0]);
     }
 
@@ -407,7 +409,7 @@ class FullSyncTest extends E2ETestCase
         $this->assertFileExists($this->workDir.'/ready');
     }
 
-    public function test_a_port_that_comes_to_lead_to_another_server_stops_the_sync(): void
+    public function test_a_port_that_comes_to_lead_to_another_server_stops_the_next_script(): void
     {
         // The admin login works there too, so only the system identifier tells them apart.
         self::$production->sql('CREATE ROLE '.PgCluster::quoteIdent(self::$local->superuser).' SUPERUSER LOGIN PASSWORD '.PgCluster::quoteLiteral(self::$local->password));
@@ -822,7 +824,7 @@ class FullSyncTest extends E2ETestCase
     private function switchAfterRestore(): void
     {
         [$go, $ready] = [escapeshellarg($this->workDir.'/go'), escapeshellarg($this->workDir.'/ready')];
-        $this->postgresConfig(['bin_dir' => $this->wrapRestore("\"\$real\" \"\$@\" || exit; touch {$go}; until [ -e {$ready} ]; do sleep 0.05; done")]);
+        $this->postgresConfig(['bin_dir' => $this->wrapRestore("\"\$real\" \"\$@\" || exit; touch {$go}; for ((i = 0; i < 600; i++)); do [ -e {$ready} ] && exit; sleep 0.05; done; exit 1")]);
     }
 
     /** @param  array<string, mixed>  $settings */

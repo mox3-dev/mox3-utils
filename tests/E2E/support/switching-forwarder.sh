@@ -8,7 +8,10 @@ trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; exit' TERM EXIT
 forward() { # a name for the process, as ps and the listener check see it
     (exec -a "$1" "$php" "$forwarder" "$port" 127.0.0.1 "$2") &
     pid=$!
-    until (: < "/dev/tcp/127.0.0.1/$port") 2>/dev/null; do sleep 0.05; done
+    until (: < "/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+        kill -0 "$pid" 2>/dev/null || exit 1
+        sleep 0.05
+    done
 }
 
 forward "$5" "$6"
