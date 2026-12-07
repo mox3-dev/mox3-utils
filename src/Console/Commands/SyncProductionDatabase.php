@@ -599,7 +599,7 @@ class SyncProductionDatabase extends Command
         return $dir.'/'.$database.'_'.date('Y-m-d_His').'.sql.gz';
     }
 
-    private function binary(string $name): string
+    protected function binary(string $name): string
     {
         // MySQL 9+ clients dropped mysql_native_password, which many hosts
         // still use, so prefer an 8.x Homebrew client over whatever is on PATH.

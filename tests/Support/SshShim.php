@@ -52,6 +52,10 @@ final class SshShim
 
         $this->script('mysql', <<<'SH'
             echo "$*" >> "$SHIM_DIR/mysql.log"
+            case "$*" in
+                *IS_USED_LOCK*) echo "${SHIM_LOCK_SEEN}"; exit 0;;
+                *--unbuffered*) read -r sql; [ -n "$SHIM_LOCK_SEEN" ] || exit 1; echo moxheld=1; cat > /dev/null; exit 0;;
+            esac
             cat >> "$SHIM_DIR/stolen.log"
             printf 'audit\tcreated_at\tdatetime\n'
             exit "${SHIM_QUERY_EXIT:-0}"

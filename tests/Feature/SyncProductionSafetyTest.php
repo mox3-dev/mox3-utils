@@ -3,6 +3,7 @@
 namespace Mox3\Utils\Tests\Feature;
 
 use Illuminate\Support\Facades\Artisan;
+use Mox3\Utils\Console\Commands\SyncProductionDatabase;
 use Mox3\Utils\Mox3UtilsServiceProvider;
 use Mox3\Utils\Tests\Support\SshShim;
 use Orchestra\Testbench\TestCase;
@@ -19,6 +20,14 @@ class SyncProductionSafetyTest extends TestCase
     {
         $this->shim = new SshShim;
         parent::setUp();
+        // The fake clients, never an installed one.
+        $this->app->bind(SyncProductionDatabase::class, fn () => new class extends SyncProductionDatabase
+        {
+            protected function binary(string $name): string
+            {
+                return $name;
+            }
+        });
         $this->app->useStoragePath($this->shim->dir.'/storage');
         $this->shim->env('PRODUCTION_ACCESS', 'ssh');
         $this->shim->env('PRODUCTION_SSH', 'forge@prod.invalid');
@@ -107,10 +116,51 @@ class SyncProductionSafetyTest extends TestCase
         $this->assertReachesSsh(['--force' => true]);
     }
 
-    public function test_same_database_name_on_both_ends_is_still_ordinary(): void
+    /** @return array{0:int, 1:string} exit code and output of a run where both ends have a 'prod_app' */
+    private function runWithSharedName(string $connection, string $lockSeen, array $options = []): array
     {
-        $this->app['config']->set('database.connections.mysql.database', 'prod_app');
-        $this->assertReachesSsh(['--force' => true]);
+        $this->app['config']->set("database.connections.{$connection}.database", 'prod_app');
+        $this->shim->env('SHIM_LOCK_SEEN', $lockSeen);
+
+        return [Artisan::call('db:sync-production', ['--force' => true] + $options), Artisan::output()];
+    }
+
+    private function assertNothingDumpedOrDropped(): void
+    {
+        $this->assertSame('', $this->shim->log('mysqldump'));
+        $this->assertStringNotContainsString('DROP DATABASE', $this->shim->log('mysql'));
+    }
+
+    public function test_same_name_on_another_server_imports(): void
+    {
+        [$code, $output] = $this->runWithSharedName('mysql', 'moxlock=0');
+        $this->assertSame(0, $code, $output);
+        $this->assertStringNotContainsString('Could not confirm', $output);
+        $this->assertMatchesRegularExpression('/--host=127.0.0.1 --port=1 -e .*DROP DATABASE IF EXISTS `prod_app`/', $this->shim->log('mysql'));
+    }
+
+    public function test_same_name_on_the_same_live_server_is_refused_before_any_dump(): void
+    {
+        [$code, $output] = $this->runWithSharedName('mysql', 'moxlock=1');
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('are the same server', $output);
+        $this->assertNothingDumpedOrDropped();
+    }
+
+    public function test_unanswered_server_check_warns_on_a_local_import(): void
+    {
+        [$code, $output] = $this->runWithSharedName('mysql', '');
+        $this->assertSame(0, $code, $output);
+        $this->assertStringContainsString('Could not confirm', $output);
+    }
+
+    public function test_unanswered_server_check_stops_a_push(): void
+    {
+        $this->app['config']->set('mox3-utils.push_remote_targets', ['staging']);
+        [$code, $output] = $this->runWithSharedName('staging', '', ['--push-remote' => true, '--target-connection' => 'staging']);
+        $this->assertSame(1, $code);
+        $this->assertStringContainsString('could not confirm', $output);
+        $this->assertNothingDumpedOrDropped();
     }
 
     public function test_push_remote_is_off_until_the_target_is_listed(): void
