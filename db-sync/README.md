@@ -222,7 +222,7 @@ one table in full.
   "What `--push-remote` refuses" below.
 - It refuses to overwrite a database it is dumping. All `--databases` pairs are
   checked before the first one runs. When a target has the same database name as a
-  source, it also asks both servers, before any dump, whether they are the same one
+  source, a local source is asked too, like the remote ones above: it asks both servers, before any dump, whether they are the same one
   (a named lock held on the target and looked up from the source). If they cannot
   answer, a local import continues with a warning. A push has stricter checks.
 - It refuses a tunnel whose `TUNNEL_LOCAL_PORT` is also the other connection's local
