@@ -8,11 +8,13 @@ use Mox3\Utils\DbSync\AccessSettings;
 use Mox3\Utils\DbSync\DatabaseTargets;
 use Mox3\Utils\DbSync\MysqlOptionFile;
 use Mox3\Utils\DbSync\PdoIntrospector;
+use Mox3\Utils\DbSync\SameServerCheck;
 use Mox3\Utils\DbSync\ShellCommands;
 use Mox3\Utils\DbSync\SourceIntrospector;
 use Mox3\Utils\DbSync\SshIntrospector;
 use Mox3\Utils\DbSync\SshTunnel;
 use Mox3\Utils\DbSync\StdinCommand;
+use Mox3\Utils\DbSync\SyncGuard;
 use Mox3\Utils\DbSync\TrimPlan;
 use Mox3\Utils\DbSync\TrimPlanner;
 use Mox3\Utils\DbSync\TrimSpec;
@@ -48,6 +50,14 @@ class SyncProductionDatabase extends Command
 
     public function handle(): int
     {
+        // Both: --env changes the detected environment but not config('app.env').
+        $refusal = SyncGuard::productionRefusal((string) config('app.env'), (string) $this->laravel->environment());
+        if ($refusal !== null) {
+            $this->error($refusal);
+
+            return self::FAILURE;
+        }
+
         $dumpOnly = (bool) $this->option('dump-only');
         $pushRemote = (bool) $this->option('push-remote');
 
@@ -70,7 +80,7 @@ class SyncProductionDatabase extends Command
 
         $target = null;
         if (! $dumpOnly) {
-            $target = $this->resolveTarget($pushRemote, $source);
+            $target = $this->resolveTarget($pushRemote);
             if ($target === null) {
                 return self::FAILURE;
             }
@@ -80,6 +90,14 @@ class SyncProductionDatabase extends Command
             $pairs = $this->databasePairs($source, $target);
         } catch (InvalidArgumentException $e) {
             $this->error($e->getMessage());
+
+            return self::FAILURE;
+        }
+
+        // Every job is checked before the first one runs.
+        $refusal = $target === null ? null : SyncGuard::overwriteRefusal($source, $target, $pairs);
+        if ($refusal !== null) {
+            $this->error($refusal);
 
             return self::FAILURE;
         }
@@ -100,6 +118,10 @@ class SyncProductionDatabase extends Command
             $this->openTunnelIfNeeded($source);
             if ($target !== null) {
                 $this->openTunnelIfNeeded($target);
+
+                if (! $this->confirmDifferentServers($source, $target, $pairs, $pushRemote)) {
+                    return self::FAILURE;
+                }
             }
 
             $results = [];
@@ -110,7 +132,6 @@ class SyncProductionDatabase extends Command
                 $jobTarget = $target?->withDatabase($tgtDb);
 
                 try {
-                    $this->guardNotSelfOverwrite($jobSource, $jobTarget);
                     $this->syncOne($jobSource, $jobTarget, $dumpOnly);
                     $results[] = [$srcDb, $tgtDb, 'ok'];
                 } catch (Throwable $e) {
@@ -148,16 +169,64 @@ class SyncProductionDatabase extends Command
         return [[$source->database, $target?->database ?? $source->database]];
     }
 
-    /** Refuse to import into the exact physical database being dumped. */
-    private function guardNotSelfOverwrite(AccessSettings $source, ?AccessSettings $target): void
+    /**
+     * Settings cannot show every way two connections reach one server, so when a
+     * target has the same name as a source, ask the servers before any dump or
+     * drop. No answer stops a push; a local import only warns, as its target has
+     * already been checked to be local.
+     *
+     * @param list<array{0:string, 1:string}> $pairs
+     */
+    private function confirmDifferentServers(AccessSettings $source, AccessSettings $target, array $pairs, bool $pushRemote): bool
     {
-        if ($target !== null
-            && $source->identity() === $target->identity()
-            && $source->database === $target->database) {
-            throw new RuntimeException(
-                "refusing to overwrite '{$source->database}' with itself (source and target resolve to the same endpoint)."
-            );
+        $database = SyncGuard::sharedDatabase($pairs);
+        if ($database === null) {
+            return true;
         }
+
+        $lock = 'mox3_sync_'.bin2hex(random_bytes(12));
+        $same = SameServerCheck::run(
+            [
+                $this->binary('mysql'), '--defaults-extra-file='.$this->optionFileFor($target),
+                ...ShellCommands::endpointArgs($target->effectiveHost(), $target->effectivePort()),
+                '--connect-timeout=10', '--unbuffered', '-N', '-B',
+            ],
+            "SELECT CONCAT('moxheld=', GET_LOCK('{$lock}', 0));",
+            '/\bmoxheld=1\b/',
+            fn (): string => $this->querySource($source, "SELECT CONCAT('moxlock=', IS_USED_LOCK('{$lock}') IS NOT NULL)")
+        );
+
+        if ($same === true) {
+            $this->error("Refusing to overwrite '{$database}' with itself (source and target are the same server).");
+
+            return false;
+        }
+
+        if ($same === null && $pushRemote) {
+            $this->error("Refusing to push: could not confirm that source and target are different servers, and both have a database named '{$database}'.");
+
+            return false;
+        }
+
+        if ($same === null) {
+            $this->warn('Could not confirm that source and target are different servers. Continuing, because the target is local.');
+        }
+
+        return true;
+    }
+
+    private function querySource(AccessSettings $source, string $sql): string
+    {
+        $command = $source->isSsh()
+            ? ShellCommands::sshQueryCommand((string) $source->sshTarget, $source->username, $source->password, $sql)
+            : sprintf(
+                '%s --defaults-extra-file=%s -N -B -e %s',
+                escapeshellarg($this->binary('mysql')),
+                escapeshellarg($this->optionFileFor($source)),
+                escapeshellarg($sql)
+            );
+
+        return $this->runShellCapture($command, 'server check');
     }
 
     /** Full dump → (backup) → reset → import lifecycle for one database. */
@@ -209,11 +278,19 @@ class SyncProductionDatabase extends Command
         );
     }
 
-    private function resolveTarget(bool $pushRemote, AccessSettings $source): ?AccessSettings
+    private function resolveTarget(bool $pushRemote): ?AccessSettings
     {
         if (! $pushRemote) {
             // Mode 2 — the local default connection, always reached directly.
-            return $this->resolveSettings((string) config('database.default'));
+            $target = $this->resolveSettings((string) config('database.default'));
+            $refusal = $target === null ? null : SyncGuard::localTargetRefusal($target, (array) config('mox3-utils.local_hosts', []));
+            if ($refusal !== null) {
+                $this->error($refusal);
+
+                return null;
+            }
+
+            return $target;
         }
 
         // Mode 3 — a distinct remote target connection, strongly guarded.
@@ -241,8 +318,9 @@ class SyncProductionDatabase extends Command
             return null;
         }
 
-        if ($source->identity() === $target->identity() && $source->database === $target->database) {
-            $this->error('Refusing to import into the same physical database being dumped (source and target resolve to the same endpoint).');
+        $refusal = SyncGuard::pushTargetRefusal($targetConnection, (array) config('mox3-utils.push_remote_targets', []));
+        if ($refusal !== null) {
+            $this->error($refusal);
 
             return null;
         }
@@ -423,7 +501,8 @@ class SyncProductionDatabase extends Command
         $this->warn("Backing up destination {$target->database} → {$backup}");
         $cnf = $this->optionFileFor($target);
         $command = ShellCommands::directDumpCommand(
-            $this->binary('mysqldump'), $cnf, ShellCommands::dumpOptions(false), $target->database, $backup
+            $this->binary('mysqldump'), $cnf,
+            $this->endpointOptions($target).' '.ShellCommands::dumpOptions(false), $target->database, $backup
         );
         $this->runShell($command, 'backup');
     }
@@ -433,9 +512,10 @@ class SyncProductionDatabase extends Command
         $this->info("Resetting target database {$target->database}");
         $cnf = $this->optionFileFor($target);
         $command = sprintf(
-            '%s --defaults-extra-file=%s -e %s',
+            '%s --defaults-extra-file=%s %s -e %s',
             escapeshellarg($this->binary('mysql')),
             escapeshellarg($cnf),
+            $this->endpointOptions($target),
             escapeshellarg(ShellCommands::resetDatabaseSql($target->database))
         );
         $this->runShell($command, 'reset target');
@@ -450,9 +530,18 @@ class SyncProductionDatabase extends Command
             $cnf,
             $target->database,
             $dumpFile,
-            (bool) $this->option('strip-foreign-keys')
+            (bool) $this->option('strip-foreign-keys'),
+            $this->endpointOptions($target)
         );
         $this->runShell($command, 'import');
+    }
+
+    private function endpointOptions(AccessSettings $target): string
+    {
+        return implode(' ', array_map(
+            'escapeshellarg',
+            ShellCommands::endpointArgs($target->effectiveHost(), $target->effectivePort())
+        ));
     }
 
     private function optionFileFor(AccessSettings $s): string

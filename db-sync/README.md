@@ -88,7 +88,8 @@ php artisan db:sync-production --backup      # back up local first
 php artisan db:sync-production --data-only   # skip table structure
 php artisan db:sync-production --force        # skip the confirmation
 
-# Mode 3 — dump remote → drop/recreate a REMOTE target → import (guarded)
+# Mode 3 — dump remote → drop/recreate a REMOTE target → import
+# (the target must be listed in mox3-utils.push_remote_targets)
 php artisan db:sync-production --push-remote --target-connection=staging --force
 
 # Multiple databases in one run (repeatable or comma-separated).
@@ -184,10 +185,42 @@ one table in full.
 
 - Credentials for local `mysqldump`/`mysql` go through a temporary 0600
   `--defaults-extra-file`, never on the command line. The `ssh` path sends the
-  remote option file over SSH stdin, so no password appears in any process list.
-- `--push-remote` is destructive on a remote server: it requires `--force`, prints
-  the exact host/DB to be dropped, and refuses when the target host:port + database
-  equals the source being dumped.
+  remote script over SSH stdin, so no password appears in any process list.
+- The command never runs in a production app (`APP_ENV` of `production` or `prod`),
+  `--dump-only` included. Nothing overrides this, `--env` and `--force` included.
+- The default import only erases a local database: the default connection must use
+  `direct` access and a loopback or socket host, or a host listed in
+  `mox3-utils.local_hosts`. `--force` does not override this.
+- `--push-remote` is off unless the target connection is listed in
+  `mox3-utils.push_remote_targets`. It also requires `--force`.
+- It refuses to overwrite a database it is dumping. All `--databases` pairs are
+  checked before the first one runs. When a target has the same database name as a
+  source, it also asks both servers, before any dump, whether they are the same one
+  (a named lock held on the target and looked up from the source). If they cannot
+  answer, a push is refused and a local import continues with a warning.
+- It refuses a tunnel whose `TUNNEL_LOCAL_PORT` is also the other connection's local
+  port, because the target could then be the source's server.
+
+```php
+// config/mox3-utils.php
+'local_hosts' => ['mysql'],              // Docker or Sail service names
+'push_remote_targets' => ['staging'],    // connections --push-remote may erase
+```
+
+### Upgrading to 0.4.2
+
+Importing production into MySQL on `127.0.0.1` or `localhost` needs no change. A
+published `config/mox3-utils.php` without the new keys gets the safe defaults (both
+lists empty). Add the keys to it, or publish it first, if the project:
+
+- **uses a Docker or Sail database host** (`DB_HOST=mysql`): add the host to
+  `local_hosts`.
+- **uses `--push-remote`**: add each target connection's name to
+  `push_remote_targets`.
+- **runs the command with `APP_ENV=production`** (a server-side `--dump-only`, for
+  example): that no longer works. Run it from a development machine.
+
+Run `php artisan config:clear` if the config is cached.
 
 ### Verification checklist
 

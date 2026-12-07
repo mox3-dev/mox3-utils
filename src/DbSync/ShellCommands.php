@@ -11,6 +11,23 @@ final class ShellCommands
         return $hostA === $hostB && $portA === $portB;
     }
 
+    /**
+     * The endpoint as command-line options, for commands that erase. The client
+     * reads ~/.my.cnf after our option file, so a host there would win over the
+     * checked one; the command line wins over both. No port for localhost: that
+     * is a socket, and some clients switch to TCP when given a port.
+     *
+     * @return list<string>
+     */
+    public static function endpointArgs(string $host, int $port): array
+    {
+        if ($host === '' || strtolower($host) === 'localhost') {
+            return ['--host=localhost'];
+        }
+
+        return ["--host={$host}", "--port={$port}"];
+    }
+
     public static function tunnelArgs(string $sshTarget, string $tunnelRemote, int $localPort): array
     {
         [$remoteHost, $remotePort] = array_pad(explode(':', $tunnelRemote, 2), 2, '3306');
@@ -305,7 +322,7 @@ final class ShellCommands
         return 'LC_ALL=C awk \'{ if ($0 ~ /^[[:space:]]*CONSTRAINT `[^`]+` FOREIGN KEY/) next; if (h) { if ($0 ~ /^\)/ && p ~ /,[[:space:]]*$/) sub(/,[[:space:]]*$/, "", p); print p } p=$0; h=1 } END { if (h) print p }\'';
     }
 
-    public static function importCommand(string $mysqlBin, string $cnf, string $database, string $dumpFile, bool $stripForeignKeys = false): string
+    public static function importCommand(string $mysqlBin, string $cnf, string $database, string $dumpFile, bool $stripForeignKeys = false, string $endpointOptions = ''): string
     {
         $preamble = "SET SESSION innodb_strict_mode=0; SET FOREIGN_KEY_CHECKS=0; SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';";
         $postamble = 'SET FOREIGN_KEY_CHECKS=1;';
@@ -316,13 +333,14 @@ final class ShellCommands
         }
 
         return sprintf(
-            '( echo %s; gunzip < %s; echo %s ) | %s | %s --defaults-extra-file=%s --max_allowed_packet=512M --net_buffer_length=16384 %s',
+            '( echo %s; gunzip < %s; echo %s ) | %s | %s --defaults-extra-file=%s%s --max_allowed_packet=512M --net_buffer_length=16384 %s',
             escapeshellarg($preamble),
             escapeshellarg($dumpFile),
             escapeshellarg($postamble),
             $filters,
             escapeshellarg($mysqlBin),
             escapeshellarg($cnf),
+            $endpointOptions === '' ? '' : ' '.$endpointOptions,
             escapeshellarg($database)
         );
     }

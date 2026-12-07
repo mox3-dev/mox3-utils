@@ -24,6 +24,17 @@ class ShellCommandsTest extends TestCase
         $this->assertContains('bastion@ec2', $args);
     }
 
+    public function test_endpoint_args_pin_the_checked_host(): void
+    {
+        $this->assertSame(['--host=127.0.0.1', '--port=3307'], ShellCommands::endpointArgs('127.0.0.1', 3307));
+        $this->assertSame(['--host=localhost'], ShellCommands::endpointArgs('localhost', 3306));
+        $this->assertSame(['--host=localhost'], ShellCommands::endpointArgs('', 3306));
+        $this->assertStringContainsString(
+            "--defaults-extra-file='/tmp/cnf' --host=x --max_allowed_packet",
+            ShellCommands::importCommand('mysql', '/tmp/cnf', 'app', '/tmp/o.gz', false, '--host=x')
+        );
+    }
+
     public function test_tunnel_args_default_remote_port_to_3306(): void
     {
         $args = ShellCommands::tunnelArgs('bastion@ec2', 'db.internal', 13306);

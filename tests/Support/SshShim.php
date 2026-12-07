@@ -58,6 +58,8 @@ final class SshShim
             SH);
 
         $this->env('SHIM_DIR', $this->dir);
+        // A ~/.my.cnf could point a real client at a real server.
+        $this->env('HOME', $this->dir);
         $this->env('PATH', $this->dir.'/bin:'.getenv('PATH'));
     }
 

@@ -45,4 +45,30 @@ return [
 
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Hosts that count as local
+    |--------------------------------------------------------------------------
+    |
+    | A default import erases the default connection's database, so it only runs
+    | when that database is local: loopback, a socket, or a host listed here
+    | (exact name, for example the Docker or Sail service 'mysql'). Never list a
+    | server that is not this machine. --force does not override this.
+    |
+    */
+
+    'local_hosts' => [],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Connections --push-remote may erase
+    |--------------------------------------------------------------------------
+    |
+    | Connection names allowed as --target-connection with --push-remote. Empty
+    | turns --push-remote off. Never list production.
+    |
+    */
+
+    'push_remote_targets' => [],
+
 ];
