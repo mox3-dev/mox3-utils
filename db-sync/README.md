@@ -6,7 +6,7 @@ it to a remote target):
 - **Laravel projects** — the `db:sync-production` Artisan command, shipped by the
   `mox3-dev/mox3-utils` Composer package. It works with MySQL and with Postgres (see
   "Postgres" below). The rest of the Laravel section describes MySQL.
-- **WordPress / non-Laravel projects** — the `sync-db.sh` bash script (config-file driven).
+- **WordPress sites**: [`wp mox3 pull`](../wp-sync/README.md).
 
 ## Laravel: `db:sync-production` (Composer package)
 
@@ -491,11 +491,9 @@ to an existing server. It needs the Postgres 14+ binaries on the PATH
 MOX3_PG_E2E=1 vendor/bin/phpunit tests/E2E
 ```
 
-## WordPress / non-Laravel: `sync-db.sh`
+## WordPress
 
-A framework-agnostic bash script driven by a `.db-sync.conf` file. See the script
-header for configuration. (Note: `sync-db.sh` and `.db-sync.conf.example` are being
-restored separately.)
+See [`wp mox3 pull`](../wp-sync/README.md).
 
 ## License
 

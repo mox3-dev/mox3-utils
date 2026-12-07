@@ -1,0 +1,2 @@
+# WordPress tool, loaded from a clone. Composer dist installs do not need it.
+/wp-sync export-ignore
