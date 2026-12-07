@@ -11,6 +11,8 @@ use Mox3\Utils\DbSync\DatabaseTargets;
 use Mox3\Utils\DbSync\LocalListener;
 use Mox3\Utils\DbSync\MysqlOptionFile;
 use Mox3\Utils\DbSync\PdoIntrospector;
+use Mox3\Utils\DbSync\Postgres\ConnectionConfig;
+use Mox3\Utils\DbSync\Postgres\PostgresSync;
 use Mox3\Utils\DbSync\SameServerCheck;
 use Mox3\Utils\DbSync\ShellCommands;
 use Mox3\Utils\DbSync\SourceIntrospector;
@@ -44,7 +46,7 @@ class SyncProductionDatabase extends Command
                             {--read-only-source : Dump with a source login that has only SELECT and SHOW VIEW: leave events, routines and triggers out of the dump (config mox3-utils.read_only_source sets the default)}
                             {--force : Skip the destructive-action confirmation}';
 
-    protected $description = 'Dump a remote MySQL database and optionally import it into a local or remote target.';
+    protected $description = 'Dump a remote MySQL or Postgres database and optionally import it into a local (or, for MySQL, remote) target.';
 
     /** @var list<string> Temp files to remove on completion. */
     private array $tempFiles = [];
@@ -77,7 +79,13 @@ class SyncProductionDatabase extends Command
             return self::FAILURE;
         }
 
-        $source = $this->resolveSettings((string) $this->option('source-connection'));
+        $sourceName = (string) $this->option('source-connection');
+        $sourceRaw = config("database.connections.{$sourceName}");
+        if (is_array($sourceRaw) && $this->isPostgresConfig($sourceRaw)) {
+            return (new PostgresSync($this, $this->input->hasParameterOption('--log-days')))->run($sourceName, $sourceRaw);
+        }
+
+        $source = $this->resolveSettings($sourceName);
         if ($source === null) {
             return self::FAILURE;
         }
@@ -163,6 +171,18 @@ class SyncProductionDatabase extends Command
         } finally {
             $this->closeInfra();
         }
+    }
+
+    /** True when the connection resolves to driver pgsql. Never throws: an odd url stays on the MySQL path. */
+    private function isPostgresConfig(array $config): bool
+    {
+        try {
+            $driver = ConnectionConfig::parse($config)['driver'] ?? null;
+        } catch (Throwable) {
+            $driver = $config['driver'] ?? null;
+        }
+
+        return $driver === 'pgsql';
     }
 
     /**

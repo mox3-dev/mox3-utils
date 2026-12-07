@@ -1,0 +1,136 @@
+<?php
+
+namespace Mox3\Utils\Tests\Feature;
+
+use Mox3\Utils\Mox3UtilsServiceProvider;
+use Orchestra\Testbench\TestCase;
+
+class SyncProductionPostgresGuardTest extends TestCase
+{
+    protected function getPackageProviders($app): array
+    {
+        return [Mox3UtilsServiceProvider::class];
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        $pg = static fn (string $db): array => [
+            'driver' => 'pgsql', 'host' => 'pg.example.invalid', 'port' => 5432,
+            'username' => 'u', 'password' => 'p', 'database' => $db,
+        ];
+        $app['config']->set('database.default', 'pglocal');
+        $app['config']->set('database.connections.pglocal', array_merge($pg('local_app'), ['host' => '127.0.0.1']));
+        $app['config']->set('database.connections.pgprod', $pg('prod_app'));
+        $app['config']->set('database.connections.pgurl', ['driver' => 'pgsql', 'url' => 'postgres://u:p@pg.example.invalid:5432/prod_url']);
+        $app['config']->set('database.connections.pgonlyurl', ['url' => 'postgres://u:p@pg.example.invalid:5432/prod_url']);
+        $app['config']->set('database.connections.mysqlsrc', [
+            'driver' => 'mysql', 'host' => 'db.example.invalid', 'port' => 3306,
+            'username' => 'u', 'password' => 'p', 'database' => 'prod_mysql',
+        ]);
+        $app['config']->set('database.connections.mysqlodd', [
+            'driver' => 'mysql', 'url' => 'mysql://%%%:::/', 'database' => 'x',
+        ]);
+        $app['config']->set('database.connections.sqlite2', ['driver' => 'sqlite', 'database' => ':memory:']);
+    }
+
+    /** @dataProvider refusedOptions */
+    public function test_refused_option_exits_one_naming_it(array $args, string $name): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'pgprod'] + $args)
+            ->expectsOutputToContain($name)
+            ->assertExitCode(1);
+    }
+
+    public static function refusedOptions(): array
+    {
+        return [
+            'push-remote' => [['--push-remote' => true, '--force' => true], '--push-remote'],
+            'target-connection' => [['--target-connection' => 'pglocal'], '--target-connection'],
+            'databases' => [['--databases' => ['a']], '--databases'],
+            'strip-foreign-keys' => [['--strip-foreign-keys' => true], '--strip-foreign-keys'],
+            'trim-logs' => [['--trim-logs' => true], '--trim-logs'],
+            'trim-table' => [['--trim-table' => ['a:b']], '--trim-table'],
+            'log-days' => [['--log-days' => '10'], '--log-days'],
+            'data-only' => [['--data-only' => true], '--data-only'],
+        ];
+    }
+
+    public function test_sqlite_source_message_is_unchanged(): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'sqlite2', '--dump-only' => true])
+            ->expectsOutputToContain('not a configured MySQL connection')
+            ->assertExitCode(1);
+    }
+
+    public function test_postgres_source_with_mysql_target_is_refused(): void
+    {
+        $this->app['config']->set('database.default', 'mysqlsrc');
+        $this->artisan('db:sync-production', ['--source-connection' => 'pgprod', '--force' => true])
+            ->expectsOutputToContain('must be a Postgres connection')
+            ->assertExitCode(1);
+    }
+
+    public function test_postgres_source_with_sqlite_target_is_refused(): void
+    {
+        $this->app['config']->set('database.default', 'sqlite2');
+        $this->artisan('db:sync-production', ['--source-connection' => 'pgprod', '--force' => true])
+            ->expectsOutputToContain('must be a Postgres connection')
+            ->assertExitCode(1);
+    }
+
+    public function test_mysql_source_with_pgsql_default_target_gets_todays_error(): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'mysqlsrc', '--force' => true])
+            ->expectsOutputToContain("Connection 'pglocal' is not a configured MySQL connection")
+            ->assertExitCode(1);
+    }
+
+    public function test_mysql_source_with_odd_url_stays_on_mysql_path(): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'mysqlodd', '--push-remote' => true, '--force' => true])
+            ->expectsOutputToContain('requires --target-connection')
+            ->assertExitCode(1);
+    }
+
+    public function test_url_only_postgres_source_takes_postgres_path(): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'pgonlyurl', '--force' => true])
+            ->expectsOutputToContain('Postgres sync is not implemented yet')
+            ->assertExitCode(1);
+    }
+
+    public function test_url_postgres_source_dump_only_reaches_stub(): void
+    {
+        $this->artisan('db:sync-production', ['--source-connection' => 'pgurl', '--dump-only' => true])
+            ->expectsOutputToContain('Postgres sync is not implemented yet')
+            ->assertExitCode(1);
+    }
+
+    public function test_ssh_access_without_target_is_refused(): void
+    {
+        putenv('PGPROD_ACCESS=ssh');
+        $_ENV['PGPROD_ACCESS'] = 'ssh';
+        try {
+            $this->artisan('db:sync-production', ['--source-connection' => 'pgprod', '--dump-only' => true])
+                ->expectsOutputToContain('no ssh target')
+                ->assertExitCode(1);
+        } finally {
+            putenv('PGPROD_ACCESS');
+            unset($_ENV['PGPROD_ACCESS']);
+        }
+    }
+
+    public function test_tunnel_access_missing_settings_is_refused(): void
+    {
+        putenv('PGPROD_ACCESS=tunnel');
+        $_ENV['PGPROD_ACCESS'] = 'tunnel';
+        try {
+            $this->artisan('db:sync-production', ['--source-connection' => 'pgprod', '--dump-only' => true])
+                ->expectsOutputToContain('PGPROD_TUNNEL_LOCAL_PORT')
+                ->assertExitCode(1);
+        } finally {
+            putenv('PGPROD_ACCESS');
+            unset($_ENV['PGPROD_ACCESS']);
+        }
+    }
+}
