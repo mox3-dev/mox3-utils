@@ -23,7 +23,12 @@ final class LocalAdmin
 
     private const SHOWN = 10;
 
+    private const SWAP_TRIES = 5;
+
     private ?string $systemId = null;
+
+    /** Set when a swap's outcome is unknown: drop nothing from then on. */
+    private bool $frozen = false;
 
     /** @param  PgEndpoint  $admin  the target's host and port, a superuser login, the maintenance database */
     public function __construct(
@@ -164,6 +169,57 @@ final class LocalAdmin
     }
 
     /**
+     * Put the staging database in the place of the live one, which keeps its data under the old name. Both
+     * renames happen in one transaction. If this throws anything but SwapUnknown, nothing has changed.
+     *
+     * @throws SwapUnknown
+     */
+    public function swap(Staging $staging): void
+    {
+        $this->runner->shielded(function () use ($staging): void {
+            for ($try = 1; ; $try++) {
+                $result = $error = null;
+                try {
+                    $result = $this->script($this->swapSql($staging), app: $staging->tag(), throw: false);
+                } catch (\Throwable $e) {
+                    $error = $e;
+                }
+
+                // The server's word, not psql's: a client can fail after the commit.
+                if ($this->swapped($staging)) {
+                    return;
+                }
+                if ($result === null) {
+                    throw $error;
+                }
+                // 55006 is object_in_use.
+                if (preg_match('/\b55006:/', $result->stderr) !== 1) {
+                    // The first line; the rest is server source locations.
+                    throw new \RuntimeException(rtrim('The swap failed and nothing was changed. '.strtok(trim($result->stderr), "\n")));
+                }
+                if ($try === self::SWAP_TRIES) {
+                    throw new \RuntimeException("Other sessions keep using database \"{$staging->live}\", so nothing was changed. Stop them and sync again: ".$this->sessions($staging));
+                }
+                usleep(200000);
+            }
+        });
+    }
+
+    /**
+     * After the swap, drop the database that was live before.
+     *
+     * @return ?string a warning naming what is left
+     */
+    public function dropOld(Staging $staging): ?string
+    {
+        if ($staging->liveOid === null) {
+            return null;
+        }
+
+        return $this->drop($staging->old, $staging->liveOid, $staging->live, $staging->tag(), $this->assertOid($staging->live, $staging->oid));
+    }
+
+    /**
      * Drop the staging database. Never drops one that has become the live database. Does not throw, so
      * that it cannot hide the error that led here.
      *
@@ -178,18 +234,22 @@ final class LocalAdmin
      * The one place that drops a database.
      *
      * @param  ?int  $oid  null when unknown, because CREATE DATABASE did not report back
+     * @param  string  $guard  more SQL that must succeed first
      * @return ?string a warning naming what is left
      */
-    private function drop(string $name, ?int $oid, string $live, string $tag): ?string
+    private function drop(string $name, ?int $oid, string $live, string $tag, string $guard = ''): ?string
     {
         if (preg_match('/'.self::OURS.'/D', $name) !== 1 || $name === $live) {
             throw new \LogicException("Refusing to drop database \"{$name}\".");
+        }
+        if ($this->frozen) {
+            return "Database {$name} was kept, because it could not be determined which database is live.";
         }
 
         $text = PgCatalog::literal($name);
         $pattern = PgCatalog::literal(self::OURS);
         $otherOid = $oid === null ? 'false' : "d.oid <> {$oid}::oid";
-        $guard = self::do(<<<SQL
+        $guard .= self::do(<<<SQL
             BEGIN
                 IF {$text} !~ {$pattern} OR {$text} = {$this->text($live)} OR EXISTS (
                     SELECT 1 FROM pg_database d WHERE d.datname = {$text} AND {$otherOid}
@@ -230,6 +290,88 @@ final class LocalAdmin
         }
 
         throw new \RuntimeException('An earlier session of this sync does not end.');
+    }
+
+    private function swapSql(Staging $staging): string
+    {
+        $live = $this->text($staging->live);
+        $name = $this->text($staging->name);
+        $old = $this->text($staging->old);
+        $liveOid = $staging->liveOid === null ? 'NULL::oid' : "{$staging->liveOid}::oid";
+        $moveLive = $staging->liveOid === null ? '' : "EXECUTE format('ALTER DATABASE %I RENAME TO %I', {$live}, {$old});";
+
+        // One statement, so one transaction. The sessions are ended right before the rename and not waited
+        // for: the rename itself waits, with a lock that keeps new ones out.
+        return "\\set VERBOSITY verbose\n"
+            .$this->assertOid($staging->live, $staging->liveOid)
+            .$this->assertOid($staging->name, $staging->oid)
+            .self::do(<<<SQL
+                BEGIN
+                    PERFORM pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE datid IN ({$liveOid}, {$staging->oid}::oid) AND pid <> pg_backend_pid();
+                    {$moveLive}
+                    EXECUTE format('ALTER DATABASE %I RENAME TO %I', {$name}, {$live});
+
+                    -- By id: the names could have changed hands since the check above.
+                    IF (SELECT oid FROM pg_database WHERE datname = {$live}) IS DISTINCT FROM {$staging->oid}::oid
+                        OR (SELECT oid FROM pg_database WHERE datname = {$old}) IS DISTINCT FROM {$liveOid} THEN
+                        RAISE EXCEPTION 'the databases changed during the swap';
+                    END IF;
+                END
+                SQL);
+    }
+
+    /** Whether the staging database has the live name. */
+    private function swapped(Staging $staging): bool
+    {
+        $name = static fn (?int $oid): string => $oid === null ? 'NULL' : "(SELECT datname::text FROM pg_database WHERE oid = {$oid}::oid)";
+        $sql = "SELECT jsonb_build_object('copy', {$name($staging->oid)}, 'live', {$name($staging->liveOid)});\n";
+
+        for ($try = 1; ; $try++) {
+            try {
+                $this->settle($staging->tag());
+                $now = PgCatalog::decode($this->script($sql)->stdout);
+                break;
+            } catch (\Throwable $e) {
+                if ($try === self::SWAP_TRIES) {
+                    throw $this->swapUnknown($staging, $e);
+                }
+                sleep(1);
+            }
+        }
+
+        if ($now['copy'] === $staging->live) {
+            return true;
+        }
+        // Not swapped if the copy is where it was, or someone removed it and the live database is where it was.
+        if ($now['copy'] === $staging->name || ($now['copy'] === null && $now['live'] === $staging->live)) {
+            return false;
+        }
+
+        throw $this->swapUnknown($staging);
+    }
+
+    private function swapUnknown(Staging $staging, ?\Throwable $cause = null): SwapUnknown
+    {
+        $this->frozen = true;
+
+        return new SwapUnknown("The swap may or may not have happened, so nothing was dropped. Check the databases \"{$staging->live}\", {$staging->name} and {$staging->old} on the local server by hand."
+            .($cause === null ? '' : ' '.trim($cause->getMessage())), 0, $cause);
+    }
+
+    /** The sessions that block a swap, for a message. */
+    private function sessions(Staging $staging): string
+    {
+        $oids = $staging->oid.($staging->liveOid === null ? '' : ", {$staging->liveOid}");
+        $sql = "SELECT coalesce(jsonb_agg(format('pid %s (%s, %s)', pid, usename, application_name) ORDER BY pid), '[]'::jsonb) FROM pg_stat_activity WHERE datid IN ({$oids});\n";
+
+        try {
+            $list = PgCatalog::decode($this->script($sql)->stdout);
+        } catch (\Throwable) {
+            $list = [];
+        }
+
+        return $list === [] ? 'none is open right now' : implode(', ', $list);
     }
 
     /** @param  ?array<string, mixed>  $existing  the local database to take the locale from */

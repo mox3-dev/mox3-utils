@@ -13,6 +13,8 @@ use Mox3\Utils\DbSync\Postgres\PgEndpoint;
 use Mox3\Utils\DbSync\Postgres\PgPassFile;
 use Mox3\Utils\DbSync\Postgres\PgRunner;
 use Mox3\Utils\DbSync\Postgres\Staging;
+use Mox3\Utils\DbSync\Postgres\SwapUnknown;
+use Symfony\Component\Process\Process;
 
 class LocalAdminTest extends E2ETestCase
 {
@@ -316,6 +318,510 @@ class LocalAdminTest extends E2ETestCase
 
         $admin->checkInventory($staging, $source['inventory'], false);
         $this->assertSame('0', self::$local->sql("SELECT count(*) FROM pg_namespace WHERE nspname = 'public'", $staging->name));
+    }
+
+    public function test_renaming_a_database_is_transactional(): void
+    {
+        self::$local->sql('BEGIN; ALTER DATABASE local_app RENAME TO other; ROLLBACK;');
+        $this->assertLocalUntouched();
+
+        self::$local->sql('CREATE DATABASE second; BEGIN; ALTER DATABASE local_app RENAME TO other; ALTER DATABASE second RENAME TO local_app; COMMIT;');
+        $this->assertSame(self::CANARY, self::$local->sql('SELECT note FROM public.local_canary', 'other'));
+    }
+
+    public function test_swap_puts_the_copy_in_place_and_keeps_database_level_settings(): void
+    {
+        self::$local->sql('ALTER DATABASE local_app CONNECTION LIMIT 17; GRANT CREATE ON DATABASE local_app TO app_rw WITH GRANT OPTION;'
+            ."ALTER DATABASE local_app SET \"app.tenant\" = 'it''s \\ x'; ALTER DATABASE local_app SET DateStyle = 'German, DMY';"
+            ."ALTER ROLE app_rw IN DATABASE local_app SET search_path = sales, \"Mixed Case\", \"a,b\";"
+            ."ALTER DATABASE local_app SET session_preload_libraries = plpgsql, \"plpgsql\"");
+        $before = $this->databaseFacts(self::LOCAL_DB);
+
+        $staging = $this->synced();
+
+        $this->assertNoStagingDatabases();
+        $this->assertEquals($before, $this->databaseFacts(self::LOCAL_DB));
+        $this->assertSame('app_owner', $before['owner']);
+        $this->assertSame((string) $staging->oid, self::$local->sql("SELECT oid FROM pg_database WHERE datname = 'local_app'"));
+        $this->assertSame('app, "Mixed Case", public', $this->localSql('SHOW search_path', 'app_owner'));
+        $this->assertSame('sales, "Mixed Case", "a,b"', $this->localSql('SHOW search_path', 'app_rw'));
+        $this->assertSame('45s', $this->localSql('SHOW statement_timeout', 'app_owner'));
+        $this->assertSame('5MB', $this->localSql('SHOW work_mem', 'app_ro'));
+        $this->assertSame("it's \\ x", $this->localSql('SHOW app.tenant', 'app_ro'));
+        $this->assertSame('3', $this->localSql('SELECT count(*) FROM "Order Items", migrations WHERE "Id" = 1', 'app_owner'));
+        $this->assertFails('does not exist', fn () => $this->localSql('SELECT * FROM public.local_canary'));
+    }
+
+    public function test_a_first_run_takes_database_level_settings_from_the_source(): void
+    {
+        self::$local->sql('DROP DATABASE local_app');
+        self::$production->sql('ALTER DATABASE source_app CONNECTION LIMIT 23');
+
+        $this->synced();
+
+        $keep = static fn (array $facts): array => array_intersect_key($facts, array_flip(['owner', 'acl', 'settings', 'connection_limit', 'encoding']));
+        $this->assertEquals($keep($this->databaseFacts(self::SOURCE_DB, self::$production)), $keep($this->databaseFacts(self::LOCAL_DB)));
+        $this->assertSame('app, sales, "Mixed Case", public', $this->localSql('SHOW search_path', 'app_owner'));
+        $this->assertSame('sales, app, public', $this->localSql('SHOW search_path', 'app_rw'));
+        $this->assertNoStagingDatabases();
+    }
+
+    public function test_a_database_that_appears_during_a_first_run_is_kept(): void
+    {
+        self::$local->sql('DROP DATABASE local_app');
+        [$admin, $staging] = $this->restored();
+        self::$local->sql('CREATE DATABASE local_app');
+        self::$local->sql('CREATE TABLE precious ()', self::LOCAL_DB);
+
+        $this->assertFails('created, dropped or replaced', fn () => $admin->swap($staging));
+
+        $this->assertNull($admin->dropOld($staging));
+        $this->assertNull($admin->discard($staging));
+        $this->assertNoStagingDatabases();
+        $this->assertSame('0', $this->localSql('SELECT count(*) FROM precious'));
+    }
+
+    public function test_the_locale_of_the_local_database_is_kept(): void
+    {
+        $major = $this->binaries()->major;
+        $locales = ["LOCALE_PROVIDER libc LC_COLLATE 'C' LC_CTYPE 'POSIX'"];
+        if ($major >= 17) {
+            $locales[] = "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C'";
+        }
+        if ($major >= 16 && self::$local->sql("SELECT count(*) FROM pg_collation WHERE collprovider = 'i'") !== '0') {
+            $locales[] = "LOCALE_PROVIDER icu ICU_LOCALE 'de' ICU_RULES '&a < g' LOCALE 'C'";
+        }
+
+        foreach ($locales as $locale) {
+            self::$local->sql("DROP DATABASE local_app; CREATE DATABASE local_app OWNER app_owner TEMPLATE template0 ENCODING 'UTF8' {$locale}");
+            $before = PgCatalog::decode(self::$local->sql("SET search_path = pg_catalog;\n".PgCatalog::localFacts(self::LOCAL_DB)))['database'];
+            $this->synced();
+            $after = PgCatalog::decode(self::$local->sql("SET search_path = pg_catalog;\n".PgCatalog::localFacts(self::LOCAL_DB)))['database'];
+            unset($before['oid'], $after['oid']);
+            $this->assertSame($before, $after);
+        }
+    }
+
+    public function test_a_hostile_database_name(): void
+    {
+        $name = "we\"ird 'db' \$mox3\$ \\ :x :'y' = {\$z} %I; --";
+        $ident = PgCatalog::ident($name);
+        self::$local->sql("ALTER DATABASE local_app RENAME TO {$ident}; ALTER DATABASE {$ident} OWNER TO app_rw");
+        $admin = $this->admin();
+        $admin->facts($name);
+        $file = DumpFile::create($this->workDir, $name);
+        $admin->backup($name, $file, $this->binaries());
+        $this->assertGreaterThan(0, filesize($file));
+
+        $this->synced($name);
+
+        $this->assertSame('400', self::$local->sql('SELECT count(*) FROM sales.orders', $name));
+        $this->assertSame('app_rw', $this->databaseFacts($name)['owner']);
+        $this->assertNoStagingDatabases();
+        $this->assertSame("postgres\n{$name}", self::$local->sql('SELECT datname FROM pg_database WHERE NOT datistemplate ORDER BY 1'));
+    }
+
+    public function test_open_connections_are_ended_by_the_swap(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $idle = $this->pdo('app_owner');
+        $idle->beginTransaction();
+        $idle->exec('LOCK TABLE sales.orders');
+        $other = $this->pdo('app_ro', $staging->name);
+
+        $start = microtime(true);
+        $admin->swap($staging);
+
+        $this->assertLessThan(5, microtime(true) - $start);
+        $this->assertNull($admin->dropOld($staging));
+        foreach ([$idle, $other] as $pdo) {
+            try {
+                $pdo->query('SELECT 1');
+                $this->fail('Still connected.');
+            } catch (\PDOException) {
+            }
+        }
+        $this->assertSame('400', $this->localSql('SELECT count(*) FROM sales.orders'));
+        $this->assertNoStagingDatabases();
+    }
+
+    public function test_clients_that_reconnect_in_a_loop(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $code = '$end = microtime(true) + 60; while (microtime(true) < $end) { try { $p = new PDO($argv[1], "app_ro", $argv[2]); '
+            .'while (true) { $p->query("SELECT 1")->fetchAll(); echo "."; usleep(1000); } } catch (PDOException) {} }';
+        $dsn = 'pgsql:host=127.0.0.1;port='.self::$local->port().';dbname=local_app;sslmode=disable';
+        $clients = [];
+        try {
+            for ($i = 0; $i < 4; $i++) {
+                $clients[] = $client = new Process([PHP_BINARY, '-r', $code, $dsn, self::localPassword('app_ro')], null, null, null, 120);
+                $client->start();
+            }
+            foreach ($clients as $client) {
+                $client->waitUntil(static fn (): bool => true);
+            }
+
+            $admin->swap($staging);
+            $this->assertNull($admin->dropOld($staging));
+
+            $this->assertSame('400', $this->localSql('SELECT count(*) FROM sales.orders'));
+            $this->assertNoStagingDatabases();
+            foreach ($clients as $client) {
+                $client->clearOutput();
+                $client->waitUntil(static fn (): bool => true);
+                $this->assertTrue($client->isRunning());
+            }
+        } finally {
+            foreach ($clients as $client) {
+                $client->stop(0);
+            }
+        }
+    }
+
+    /** A frozen session in the copy makes the second of the two renames fail, every time. */
+    public function test_a_session_that_does_not_end_stops_the_swap(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $stuck = $this->pdo('app_ro', $staging->name);
+        $pid = (int) $stuck->query('SELECT pg_backend_pid()')->fetchColumn();
+
+        $this->frozen($pid, function () use ($admin, $staging, $pid): void {
+            $this->assertFails("pid {$pid} (app_ro", fn () => $admin->swap($staging));
+        });
+
+        $this->assertSame(self::CANARY, $this->localSql('SELECT note FROM public.local_canary'));
+        $this->assertSame('0', $this->databaseExists($staging->old));
+        $this->assertNull($admin->discard($staging));
+        $this->assertLocalUntouched();
+    }
+
+    public function test_a_client_killed_between_the_two_renames_changes_nothing(): void
+    {
+        $bin = $this->wrapSwap('"$real" "$@" <<< "$sql" & sleep 1.5; kill -9 $!; kill -9 $$');
+        [$admin, $staging] = $this->restored(binDir: $bin);
+        $stuck = $this->pdo('app_ro', $staging->name);
+
+        $this->frozen((int) $stuck->query('SELECT pg_backend_pid()')->fetchColumn(), function () use ($admin, $staging): void {
+            $this->assertFails('nothing was changed', fn () => $admin->swap($staging));
+            $this->assertSame('0', self::$local->sql("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{$staging->tag()}'"));
+        });
+
+        $this->assertNull($admin->discard($staging));
+        $this->assertLocalUntouched();
+    }
+
+    public function test_a_client_killed_before_the_swap_changes_nothing(): void
+    {
+        [$admin, $staging] = $this->restored(binDir: $this->wrapSwap('kill -9 $$'));
+
+        $this->assertFails('nothing was changed', fn () => $admin->swap($staging));
+
+        $this->assertStringContainsString('may be left', (string) $admin->dropOld($staging));
+        $this->assertNull($admin->discard($staging));
+        $this->assertLocalUntouched();
+    }
+
+    public function test_a_client_that_fails_after_the_commit_still_swapped(): void
+    {
+        [$admin, $staging] = $this->restored(binDir: $this->wrapSwap('feed "$@"; kill -9 $$'));
+
+        $admin->swap($staging);
+
+        $this->assertStringContainsString('it is the live database', (string) $admin->discard($staging));
+        $this->assertNull($admin->dropOld($staging));
+        $this->assertSame('400', $this->localSql('SELECT count(*) FROM sales.orders'));
+        $this->assertNoStagingDatabases();
+    }
+
+    public function test_the_sync_killed_during_the_swap_leaves_both_databases_whole(): void
+    {
+        [$admin, $staging] = $this->restored(binDir: $this->wrapSwap('kill -9 $PPID; feed "$@"'));
+
+        $passFiles = glob(sys_get_temp_dir().'/mox3pg_*') ?: [];
+        $child = pcntl_fork();
+        if ($child === 0) {
+            try {
+                $admin->swap($staging);
+            } finally {
+                posix_kill(getmypid(), SIGKILL); // no shutdown functions: they belong to the parent
+            }
+        }
+        pcntl_waitpid($child, $status);
+        $this->assertTrue(pcntl_wifsignaled($status));
+
+        for ($i = 0; $i < 40 && $this->databaseExists($staging->old) === '0'; $i++) {
+            usleep(100000);
+        }
+        // A SIGKILL leaves the password file behind; here it holds the test cluster's password.
+        foreach (array_diff(glob(sys_get_temp_dir().'/mox3pg_*') ?: [], $passFiles) as $file) {
+            if (is_file($file) && str_contains((string) file_get_contents($file), PgPassFile::render(self::$local->password))) {
+                unlink($file);
+            }
+        }
+        $this->assertSame('400', $this->localSql('SELECT count(*) FROM sales.orders'));
+        $this->assertSame(self::CANARY, self::$local->sql('SELECT note FROM public.local_canary', $staging->old));
+    }
+
+    public function test_nothing_is_dropped_when_the_outcome_cannot_be_read(): void
+    {
+        $flag = $this->workDir.'/down';
+        foreach (['feed "$@"; ', ''] as $swap) {
+            @unlink($flag);
+            $bin = $this->wrap('psql', "if [ -e '{$flag}' ]; then echo 'server down' >&2; exit 2; fi; case \"\$sql\" in *'RENAME TO'*) {$swap}touch '{$flag}'; exit 2;; *) feed \"\$@\";; esac");
+            [$admin, $staging] = $this->restored(binDir: $bin);
+            $databases = self::$local->sql('SELECT count(*) FROM pg_database');
+
+            try {
+                $admin->swap($staging);
+                $this->fail('No failure.');
+            } catch (SwapUnknown $e) {
+                $this->assertStringContainsString($staging->old, $e->getMessage());
+                $this->assertStringContainsString('server down', $e->getMessage());
+            }
+
+            unlink($flag); // the server is back, and still nothing may go
+            $this->assertStringContainsString('was kept', (string) $admin->discard($staging));
+            $this->assertStringContainsString('was kept', (string) $admin->dropOld($staging));
+            $this->assertSame($databases, self::$local->sql('SELECT count(*) FROM pg_database'));
+        }
+    }
+
+    public function test_a_live_database_replaced_by_someone_else_is_not_swapped(): void
+    {
+        [$admin, $staging] = $this->restored();
+        self::$local->sql('ALTER DATABASE local_app RENAME TO elsewhere; CREATE DATABASE local_app');
+        self::$local->sql('CREATE TABLE precious ()', self::LOCAL_DB);
+
+        $this->assertFails('created, dropped or replaced', fn () => $admin->swap($staging));
+
+        $this->assertStringContainsString('created, dropped or replaced', (string) $admin->dropOld($staging));
+        $this->assertNull($admin->discard($staging));
+        $this->assertNoStagingDatabases();
+        $this->assertSame('0', $this->localSql('SELECT count(*) FROM precious'));
+        $this->assertSame(self::CANARY, self::$local->sql('SELECT note FROM public.local_canary', 'elsewhere'));
+    }
+
+    /** The same, but too late for the check at the start: the rename itself has to notice. */
+    public function test_a_live_database_replaced_after_the_check_is_not_swapped(): void
+    {
+        $bin = $this->wrapSwap('sql="${sql/PERFORM pg_terminate_backend/PERFORM pg_sleep(2); PERFORM pg_terminate_backend}"; feed "$@"');
+        [$admin, $staging] = $this->restored(binDir: $bin);
+        $file = $this->workDir.'/replace.php';
+        file_put_contents($file, '<?php usleep(1000000); $p = new PDO($argv[1], $argv[2], $argv[3]); $p->exec("ALTER DATABASE local_app RENAME TO elsewhere"); $p->exec("CREATE DATABASE local_app");');
+        $other = new Process([PHP_BINARY, $file, 'pgsql:host=127.0.0.1;port='.self::$local->port().';dbname=postgres;sslmode=disable', self::$local->superuser, self::$local->password]);
+        $other->start();
+
+        $this->assertFails('changed during the swap', fn () => $admin->swap($staging));
+        $other->wait();
+
+        $this->assertSame('1', $this->databaseExists('local_app'));
+        $this->assertSame(self::CANARY, self::$local->sql('SELECT note FROM public.local_canary', 'elsewhere'));
+        $this->assertNull($admin->discard($staging));
+        $this->assertNoStagingDatabases();
+    }
+
+    public function test_the_wrong_server_is_neither_swapped_nor_dropped(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $id = new \ReflectionProperty($admin, 'systemId');
+        $real = $id->getValue($admin);
+        $id->setValue($admin, '1234567890');
+
+        try {
+            $admin->swap($staging);
+            $this->fail('Swapped.');
+        } catch (SwapUnknown $e) {
+            $this->assertStringContainsString('not the Postgres server seen at the start', $e->getMessage());
+        }
+        $id->setValue($admin, $real);
+        $this->assertSame(self::CANARY, $this->localSql('SELECT note FROM public.local_canary'));
+        $this->assertSame('1', $this->databaseExists($staging->name));
+
+        $admin = $this->admin();
+        $admin->facts(self::LOCAL_DB);
+        $admin->swap($staging);
+        $id->setValue($admin, '1234567890');
+        $this->assertStringContainsString('not the Postgres server', (string) $admin->dropOld($staging));
+        $this->assertSame('1', $this->databaseExists($staging->old));
+    }
+
+    public function test_drop_old_drops_only_the_database_that_was_live(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $this->assertStringContainsString('may be left', (string) $admin->dropOld($staging));
+        $this->assertSame(self::CANARY, $this->localSql('SELECT note FROM public.local_canary'));
+
+        $admin->swap($staging);
+        self::$local->sql("ALTER DATABASE {$staging->old} RENAME TO saved; CREATE DATABASE {$staging->old}");
+        $this->assertStringContainsString($staging->old, (string) $admin->dropOld($staging));
+        $this->assertSame('1', $this->databaseExists($staging->old));
+
+        self::$local->sql("DROP DATABASE {$staging->old}; ALTER DATABASE saved RENAME TO {$staging->old}");
+        self::$local->sql("BEGIN; CREATE TABLE blocker (); PREPARE TRANSACTION 'blocker'", $staging->old);
+        $warning = (string) $admin->dropOld($staging);
+        $this->assertStringContainsString("Database {$staging->old} may be left", $warning);
+        $this->assertStringContainsString('prepared transaction', $warning);
+    }
+
+    public function test_an_interrupted_sync_still_finishes_the_swap(): void
+    {
+        [$admin, $staging] = $this->restored();
+        $this->runner->interrupt();
+
+        $admin->swap($staging);
+
+        $this->assertNull($admin->dropOld($staging));
+        $this->assertSame('400', $this->localSql('SELECT count(*) FROM sales.orders'));
+        $this->assertNoStagingDatabases();
+    }
+
+    public function test_row_level_security_foreign_keys_and_materialized_views_survive(): void
+    {
+        $this->sourceSql(<<<'SQL'
+            SET ROLE app_owner;
+            CREATE TABLE app.tenants (id int PRIMARY KEY, name text);
+            CREATE TABLE app.tenant_rows (id int PRIMARY KEY, tenant_id int NOT NULL REFERENCES app.tenants (id));
+            INSERT INTO app.tenants VALUES (1, 'a'), (2, 'b');
+            INSERT INTO app.tenant_rows VALUES (1, 1), (2, 2), (3, 2);
+            CREATE TABLE app.plain (id int PRIMARY KEY, row_id int REFERENCES app.tenant_rows (id));
+            INSERT INTO app.plain VALUES (1, 3);
+            ALTER TABLE app.tenants ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE app.tenants FORCE ROW LEVEL SECURITY;
+            ALTER TABLE app.tenant_rows ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE app.tenant_rows FORCE ROW LEVEL SECURITY;
+            CREATE POLICY own ON app.tenants USING (id = current_setting('app.tenant', true)::int);
+            CREATE POLICY own ON app.tenant_rows AS RESTRICTIVE FOR SELECT TO app_ro USING (tenant_id = 2);
+            CREATE MATERIALIZED VIEW reporting.titles AS SELECT title FROM app.documents;
+            SQL);
+
+        $this->synced();
+
+        $rows = 'SELECT (SELECT count(*) FROM app.tenants), (SELECT count(*) FROM app.tenant_rows), (SELECT count(*) FROM app.plain), (SELECT count(*) FROM reporting.titles)';
+        $this->assertSame('2|3|1|4', $this->localSql($rows));
+        foreach ([
+            'SELECT oid::regclass, relrowsecurity, relforcerowsecurity FROM pg_class WHERE relkind = \'r\' AND oid >= 16384 ORDER BY oid::regclass::text COLLATE "C"',
+            'SELECT schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check FROM pg_policies ORDER BY 1, 2, 3',
+            "SELECT conrelid::regclass, conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY 1::text COLLATE \"C\", 2",
+        ] as $sql) {
+            $sql = "SET search_path = pg_catalog; {$sql}";
+            $this->assertNotSame('', $this->sourceSql($sql));
+            $this->assertSame($this->sourceSql($sql), $this->localSql($sql));
+        }
+        $this->assertSame('1', $this->localSql("SET app.tenant = 1; SELECT count(*) FROM app.tenants", 'app_owner'));
+    }
+
+    /** pg_restore turns row_security off, so refreshing such a view is an error. Nothing is lost by it. */
+    public function test_a_materialized_view_whose_owner_row_level_security_restricts_fails_the_restore(): void
+    {
+        $this->sourceSql('SET ROLE app_owner; CREATE MATERIALIZED VIEW reporting.titles AS SELECT title FROM app.documents; ALTER TABLE app.documents FORCE ROW LEVEL SECURITY');
+        [$admin, $staging] = $this->staged();
+
+        $this->assertFails('row-level security', fn () => $admin->restore($staging, $this->dump(), $this->binaries()));
+
+        $this->assertNull($admin->discard($staging));
+        $this->assertLocalUntouched();
+    }
+
+    public function test_every_role_can_do_exactly_what_it_can_on_the_source(): void
+    {
+        $this->synced();
+
+        $matrix = <<<'SQL'
+            SET search_path = pg_catalog;
+            WITH r AS (SELECT unnest(ARRAY['app_owner', 'app_rw', 'app_ro']) r),
+            n AS (SELECT * FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname <> 'information_schema'),
+            c AS (SELECT c.* FROM pg_class c JOIN n ON n.oid = c.relnamespace),
+            p AS (
+                SELECT r, 'schema ' || nspname o, v, has_schema_privilege(r, n.oid, v) ok FROM r, n, unnest(ARRAY['USAGE', 'CREATE', 'USAGE WITH GRANT OPTION']) v
+                UNION ALL SELECT r, c.oid::regclass::text, v, has_table_privilege(r, c.oid, v) FROM r, c,
+                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'SELECT WITH GRANT OPTION']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
+                UNION ALL SELECT r, c.oid::regclass || '.' || attname, v, has_column_privilege(r, c.oid, attnum, v) FROM r, c JOIN pg_attribute a ON attrelid = c.oid AND attnum > 0 AND NOT attisdropped,
+                    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) v WHERE relkind IN ('r', 'p', 'v', 'm', 'f')
+                UNION ALL SELECT r, c.oid::regclass::text, v, CASE WHEN relkind = 'S' THEN has_sequence_privilege(r, c.oid, v) END FROM r, c, unnest(ARRAY['USAGE', 'SELECT', 'UPDATE']) v WHERE relkind = 'S'
+                UNION ALL SELECT r, f.oid::regprocedure::text, 'EXECUTE', has_function_privilege(r, f.oid, 'EXECUTE') FROM r, pg_proc f JOIN n ON n.oid = pronamespace
+                UNION ALL SELECT r, 'type ' || format_type(t.oid, NULL), 'USAGE', has_type_privilege(r, t.oid, 'USAGE') FROM r, pg_type t JOIN n ON n.oid = typnamespace
+                UNION ALL SELECT r.r, 'member of ' || x.r, 'USAGE', pg_has_role(r.r, x.r, 'USAGE') FROM r, r x
+            )
+            SELECT r, o, v, ok FROM p ORDER BY r COLLATE "C", o COLLATE "C", v COLLATE "C"
+            SQL;
+        $expected = $this->sourceSql($matrix);
+        $this->assertSame($expected, $this->localSql($matrix));
+        $this->assertGreaterThan(500, substr_count($expected, "\n"));
+        $this->assertStringContainsString('|t', $expected);
+        $this->assertStringContainsString('|f', $expected);
+
+        // For real, with the roles' own logins.
+        $denied = $allowed = 0;
+        foreach (self::APP_ROLES as $role) {
+            foreach ([
+                'SELECT count(*), sum(total) FROM sales.orders',
+                'SELECT id, name, email FROM app.customers ORDER BY id',
+                'SELECT md5(string_agg(avatar::text || tax_number, \',\' ORDER BY id)) FROM app.customers',
+                'SELECT title FROM app.documents ORDER BY id',
+                'SELECT note FROM billing.private_notes ORDER BY id',
+                'SELECT billing.count_private_notes()',
+                'SELECT owner_name FROM sales.leads ORDER BY id',
+                'SELECT count(*) FROM reporting.daily_totals',
+                'SELECT sum(total) FROM reporting.order_list',
+                'SELECT count(*) FROM billing.invoices',
+                'SELECT migration FROM public.migrations ORDER BY id',
+                "INSERT INTO app.documents (customer_id, title) VALUES (1, 'x') RETURNING id",
+                "INSERT INTO app.documents (customer_id, title, published) VALUES (1, 'x', true)",
+                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (1, 1, '2026-01-01') RETURNING id",
+                "INSERT INTO sales.orders (customer_id, total, placed_on) VALUES (99, 1, '2026-01-01')",
+                'UPDATE inventory.products SET stock = 1 RETURNING sku',
+                'UPDATE billing.invoices SET amount = 1',
+                'UPDATE billing.invoices SET order_id = 1',
+                'DELETE FROM app.customers WHERE id = 3 RETURNING id',
+                "SELECT nextval('billing.invoice_numbers')",
+                'CREATE TABLE app.made_here (id int)',
+                'DROP TABLE inventory.audit',
+                'ALTER TABLE app.documents DISABLE ROW LEVEL SECURITY',
+            ] as $sql) {
+                $run = static function (PgCluster $cluster, string $db, string $password) use ($sql, $role): string {
+                    try {
+                        return 'ok: '.$cluster->sql("BEGIN;\n{$sql};\nROLLBACK;", $db, $role, $password);
+                    } catch (\RuntimeException $e) {
+                        return 'error: '.substr($e->getMessage(), (int) strpos($e->getMessage(), 'ERROR:'));
+                    }
+                };
+                $there = $run(self::$production, self::SOURCE_DB, self::productionPassword($role));
+                $this->assertSame($there, $run(self::$local, self::LOCAL_DB, self::localPassword($role)), "{$role}: {$sql}");
+                str_starts_with($there, 'ok') ? $allowed++ : $denied++;
+            }
+        }
+        $this->assertGreaterThan(20, $allowed);
+        $this->assertGreaterThan(15, $denied);
+    }
+
+    /** The whole sequence, as a sync runs it. */
+    private function synced(string $live = self::LOCAL_DB): Staging
+    {
+        [$admin, $staging, $source] = $this->restored($live);
+        $admin->checkInventory($staging, $source['inventory'], false);
+        $admin->checkLogin($staging, $this->appLogin());
+        $admin->swap($staging);
+        $this->assertNull($admin->dropOld($staging));
+
+        return $staging;
+    }
+
+    /** A psql that behaves oddly on the swap only. */
+    private function wrapSwap(string $body): string
+    {
+        return $this->wrap('psql', "case \"\$sql\" in *'RENAME TO'*) {$body};; *) feed \"\$@\";; esac");
+    }
+
+    /** Run something while a server process of the local test cluster is stopped and cannot react to anything. */
+    private function frozen(int $pid, callable $call): void
+    {
+        $this->assertSame((string) self::$local->pid(), trim((string) shell_exec('ps -o ppid= -p '.$pid)));
+        posix_kill($pid, SIGSTOP);
+        try {
+            $call();
+        } finally {
+            posix_kill($pid, SIGCONT);
+        }
     }
 
     /** @return array{0: LocalAdmin, 1: Staging, 2: array<string, mixed>} */
