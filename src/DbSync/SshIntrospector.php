@@ -10,11 +10,11 @@ namespace Mox3\Utils\DbSync;
  */
 final class SshIntrospector implements SourceIntrospector
 {
-    /** @var callable(string): string */
+    /** @var callable(StdinCommand): string */
     private $runner;
 
     /**
-     * @param callable(string): string $runner runs a shell command, returns stdout
+     * @param callable(StdinCommand): string $runner runs a shell command, returns stdout
      */
     public function __construct(
         callable $runner,

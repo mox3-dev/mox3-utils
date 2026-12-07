@@ -12,6 +12,7 @@ use Mox3\Utils\DbSync\ShellCommands;
 use Mox3\Utils\DbSync\SourceIntrospector;
 use Mox3\Utils\DbSync\SshIntrospector;
 use Mox3\Utils\DbSync\SshTunnel;
+use Mox3\Utils\DbSync\StdinCommand;
 use Mox3\Utils\DbSync\TrimPlan;
 use Mox3\Utils\DbSync\TrimPlanner;
 use Mox3\Utils\DbSync\TrimSpec;
@@ -384,7 +385,7 @@ class SyncProductionDatabase extends Command
     {
         if ($source->isSsh()) {
             return new SshIntrospector(
-                fn (string $command): string => $this->runShellCapture($command, 'introspect'),
+                fn (StdinCommand $command): string => $this->runShellCapture($command, 'introspect'),
                 (string) $source->sshTarget,
                 $source->username,
                 $source->password
@@ -523,10 +524,18 @@ class SyncProductionDatabase extends Command
         return $name;
     }
 
-    private function runShell(string $command, string $label): void
+    private function shellProcess(string|StdinCommand $command): Process
     {
-        $process = new Process(['bash', '-c', 'set -o pipefail; '.$command]);
+        [$shell, $stdin] = $command instanceof StdinCommand ? [$command->command, $command->stdin] : [$command, null];
+        $process = new Process(['bash', '-c', 'set -o pipefail; '.$shell], input: $stdin);
         $process->setTimeout(null);
+
+        return $process;
+    }
+
+    private function runShell(string|StdinCommand $command, string $label): void
+    {
+        $process = $this->shellProcess($command);
         $process->run(function (string $type, string $buffer): void {
             $filtered = preg_replace('/.*Using a password on the command line.*\n?/', '', $buffer);
             if ($filtered !== '' && $filtered !== null) {
@@ -540,10 +549,9 @@ class SyncProductionDatabase extends Command
     }
 
     /** Run a shell command and return its stdout (used for ssh introspection). */
-    private function runShellCapture(string $command, string $label): string
+    private function runShellCapture(string|StdinCommand $command, string $label): string
     {
-        $process = new Process(['bash', '-c', 'set -o pipefail; '.$command]);
-        $process->setTimeout(null);
+        $process = $this->shellProcess($command);
         $process->run();
 
         if (! $process->isSuccessful()) {

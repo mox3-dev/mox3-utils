@@ -3,6 +3,7 @@
 namespace Mox3\Utils\Tests\Unit;
 
 use Mox3\Utils\DbSync\SshIntrospector;
+use Mox3\Utils\DbSync\StdinCommand;
 use PHPUnit\Framework\TestCase;
 
 class SshIntrospectorTest extends TestCase
@@ -14,8 +15,9 @@ class SshIntrospectorTest extends TestCase
     {
         $this->commands = [];
 
-        $runner = function (string $command) use (&$stdoutQueue): string {
-            $this->commands[] = $command;
+        $runner = function (StdinCommand $command) use (&$stdoutQueue): string {
+            $this->assertStringNotContainsString(base64_encode('[client]'), $command->command);
+            $this->commands[] = $command->stdin;
 
             return array_shift($stdoutQueue) ?? '';
         };
