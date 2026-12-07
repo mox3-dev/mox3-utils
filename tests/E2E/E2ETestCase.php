@@ -125,8 +125,8 @@ abstract class E2ETestCase extends TestCase
             'admin_password' => self::$local->password,
             'maintenance_database' => 'postgres',
             'bin_dir' => self::$local->binDir,
-            'local_hosts' => [],
         ]);
+        $config->set('mox3-utils.local_hosts', []);
     }
 
     protected static function productionPassword(string $role): string

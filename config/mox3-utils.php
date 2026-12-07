@@ -100,4 +100,26 @@ return [
 
     'read_only_source' => false,
 
+    /*
+    |--------------------------------------------------------------------------
+    | Postgres
+    |--------------------------------------------------------------------------
+    |
+    | admin_username / admin_password: the local superuser that recreates the
+    | database. Empty means the default connection's own login. Host and port
+    | always come from the default connection.
+    |
+    | maintenance_database: where the admin connects to create and rename.
+    |
+    | bin_dir: folder with psql, pg_dump and pg_restore. Empty means search.
+    |
+    */
+
+    'postgres' => [
+        'admin_username' => env('DB_SYNC_ADMIN_USERNAME'),
+        'admin_password' => env('DB_SYNC_ADMIN_PASSWORD'),
+        'maintenance_database' => env('DB_SYNC_MAINTENANCE_DATABASE', 'postgres'),
+        'bin_dir' => env('DB_SYNC_PG_BIN_DIR'),
+    ],
+
 ];

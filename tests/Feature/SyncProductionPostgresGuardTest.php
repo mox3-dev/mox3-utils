@@ -133,4 +133,33 @@ class SyncProductionPostgresGuardTest extends TestCase
             unset($_ENV['PGPROD_ACCESS']);
         }
     }
+
+    public function test_refuses_when_config_says_production(): void
+    {
+        config(['app.env' => 'production']);
+        $this->assertNotSame('production', $this->app->environment());
+
+        $this->assertRefusedInProduction();
+    }
+
+    public function test_refuses_when_the_application_says_production(): void
+    {
+        config(['app.env' => 'local']);
+        $this->app['env'] = 'production';
+
+        $this->assertRefusedInProduction();
+    }
+
+    private function assertRefusedInProduction(): void
+    {
+        config(['database.connections.prodguard' => [
+            'driver' => 'pgsql', 'host' => 'db.example.com', 'username' => 'u', 'password' => 'p', 'database' => 'app',
+        ]]);
+
+        foreach ([[], ['--dump-only' => true], ['--force' => true]] as $options) {
+            $this->artisan('db:sync-production', ['--source-connection' => 'prodguard'] + $options)
+                ->expectsOutputToContain('does not run in a production environment')
+                ->assertExitCode(1);
+        }
+    }
 }

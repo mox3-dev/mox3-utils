@@ -13,6 +13,22 @@ use Mox3\Utils\DbSync\AccessSettings;
 final class LocalGuard
 {
     /**
+     * The command never runs in production, dump-only included.
+     *
+     * @return list<string>
+     */
+    public static function productionProblems(string ...$environments): array
+    {
+        foreach ($environments as $env) {
+            if (in_array(strtolower(trim($env)), ['production', 'prod'], true)) {
+                return ['db:sync-production does not run in a production environment.'];
+            }
+        }
+
+        return [];
+    }
+
+    /**
      * Problems visible from configuration alone (no connection needed).
      *
      * @param  list<string>  $localHosts
@@ -32,7 +48,7 @@ final class LocalGuard
         }
 
         if (! self::isLocalHost($target->host, $localHosts)) {
-            $problems[] = "The target host [{$target->host}] is not local. Use a loopback address or a socket, or list the host in mox3-utils.postgres.local_hosts if it really is this machine.";
+            $problems[] = "The target host [{$target->host}] is not local. Use a loopback address or a socket, or list the host in mox3-utils.local_hosts if it really is this machine.";
         }
 
         $db = $target->database;
@@ -61,7 +77,7 @@ final class LocalGuard
         if ($serverAddr !== null) {
             $addr = preg_replace('#/(32|128)$#', '', trim($serverAddr));
             if (! self::isLocalHost((string) $addr, $localHosts)) {
-                $problems[] = "The target server answers on address [{$serverAddr}], which is not local (a forwarded port to another machine?). List it in mox3-utils.postgres.local_hosts only if it really is this machine.";
+                $problems[] = "The target server answers on address [{$serverAddr}], which is not local (a forwarded port to another machine?). List it in mox3-utils.local_hosts only if it really is this machine.";
             }
         }
 

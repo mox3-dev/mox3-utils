@@ -22,6 +22,14 @@ final class PostgresSync
     {
         $dumpOnly = (bool) $this->command->option('dump-only');
 
+        $problems = LocalGuard::productionProblems(
+            (string) config('app.env'),
+            (string) $this->command->getLaravel()->environment()
+        );
+        if ($problems !== []) {
+            return $this->refuse($problems);
+        }
+
         $problems = UnsupportedOptions::problems($this->command->option(), $this->logDaysPassed);
         if ($problems !== []) {
             return $this->refuse($problems);
