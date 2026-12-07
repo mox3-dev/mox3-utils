@@ -14,6 +14,11 @@ final class AccessSettings
         public readonly ?string $sshTarget = null,
         public readonly ?string $tunnelRemote = null,
         public readonly ?int $tunnelLocalPort = null,
+        public readonly string $driver = 'mysql',
+        public readonly ?string $sslmode = null,
+        public readonly ?string $sslcert = null,
+        public readonly ?string $sslkey = null,
+        public readonly ?string $sslrootcert = null,
     ) {}
 
     public static function fromConnection(string $connectionName, array $config, callable $env): self
@@ -23,17 +28,31 @@ final class AccessSettings
 
         $sshTarget = $env($prefix.'SSH') ?: $env($prefix.'TUNNEL_SSH');
         $localPort = $env($prefix.'TUNNEL_LOCAL_PORT');
+        $driver = strtolower((string) ($config['driver'] ?? 'mysql'));
+        $isPg = $driver === 'pgsql';
+
+        $tunnelRemote = ($r = $env($prefix.'TUNNEL_REMOTE')) !== null ? (string) $r : null;
+        if ($isPg && $tunnelRemote !== null && ! str_contains($tunnelRemote, ':')) {
+            $tunnelRemote .= ':5432';
+        }
+
+        $optional = static fn (string $key): ?string => isset($config[$key]) && $config[$key] !== '' ? (string) $config[$key] : null;
 
         return new self(
             access: in_array($access, ['direct', 'ssh', 'tunnel'], true) ? $access : 'direct',
             host: (string) ($config['host'] ?? '127.0.0.1'),
-            port: (int) ($config['port'] ?? 3306),
+            port: (int) ($config['port'] ?? ($isPg ? 5432 : 3306)),
             username: (string) ($config['username'] ?? ''),
             password: (string) ($config['password'] ?? ''),
             database: (string) ($config['database'] ?? ''),
             sshTarget: $sshTarget !== null ? (string) $sshTarget : null,
-            tunnelRemote: ($r = $env($prefix.'TUNNEL_REMOTE')) !== null ? (string) $r : null,
+            tunnelRemote: $tunnelRemote,
             tunnelLocalPort: $localPort !== null ? (int) $localPort : null,
+            driver: $driver,
+            sslmode: $optional('sslmode'),
+            sslcert: $optional('sslcert'),
+            sslkey: $optional('sslkey'),
+            sslrootcert: $optional('sslrootcert'),
         );
     }
 
@@ -50,8 +69,15 @@ final class AccessSettings
             sshTarget: $this->sshTarget,
             tunnelRemote: $this->tunnelRemote,
             tunnelLocalPort: $this->tunnelLocalPort,
+            driver: $this->driver,
+            sslmode: $this->sslmode,
+            sslcert: $this->sslcert,
+            sslkey: $this->sslkey,
+            sslrootcert: $this->sslrootcert,
         );
     }
+
+    public function isPostgres(): bool { return $this->driver === 'pgsql'; }
 
     public function isDirect(): bool { return $this->access === 'direct'; }
 
@@ -89,7 +115,7 @@ final class AccessSettings
 
     private function normalizeHostPort(string $hostPort): string
     {
-        [$host, $port] = array_pad(explode(':', $hostPort, 2), 2, '3306');
+        [$host, $port] = array_pad(explode(':', $hostPort, 2), 2, $this->isPostgres() ? '5432' : '3306');
 
         return strtolower(trim($host)).':'.trim($port);
     }
@@ -102,7 +128,7 @@ final class AccessSettings
     public function describe(): string
     {
         return match ($this->access) {
-            'ssh' => sprintf('%s @ %s (ssh → remote MySQL)', $this->database, $this->sshTarget),
+            'ssh' => sprintf('%s @ %s (ssh → remote %s)', $this->database, $this->sshTarget, $this->isPostgres() ? 'Postgres' : 'MySQL'),
             'tunnel' => sprintf('%s @ %s (tunnel via %s, local :%s)', $this->database, $this->tunnelRemote, $this->sshTarget, $this->tunnelLocalPort),
             default => sprintf('%s @ %s:%s (direct)', $this->database, $this->host, $this->port),
         };
