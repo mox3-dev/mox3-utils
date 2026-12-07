@@ -12,6 +12,8 @@ use Mox3\Utils\DbSync\Postgres\PgEndpoint;
 use Mox3\Utils\DbSync\Postgres\PgPassFile;
 use Mox3\Utils\DbSync\Postgres\PgResult;
 use Mox3\Utils\DbSync\Postgres\PgRunner;
+use Mox3\Utils\DbSync\Postgres\Preflight;
+use Mox3\Utils\DbSync\Postgres\PreflightResult;
 use Mox3\Utils\DbSync\Postgres\SourceClient;
 use Mox3\Utils\DbSync\SshTunnel;
 
@@ -223,6 +225,70 @@ class SourceClientTest extends E2ETestCase
         $this->assertTrue($dump->ok());
     }
 
+    public function test_rls_tables_for_a_read_all_login(): void
+    {
+        $this->createPlainLogin();
+        self::$production->sql('GRANT pg_read_all_data TO '.self::PLAIN);
+        $tables = ['app.documents', 'billing.private_notes'];
+        $access = $this->access(self::PLAIN, self::PLAIN_PASSWORD);
+
+        $facts = $this->plainClient()->facts();
+        $this->assertSame($tables, $facts['rls_tables']);
+        $this->assertStringContainsString('row-level security', $this->pgDump(self::PLAIN, self::PLAIN_PASSWORD)->stderr);
+        foreach ([$this->preflight($facts, $access), Preflight::dumpOnly($facts, $this->clients(), $access)] as $result) {
+            $this->assertCount(1, $result->problems);
+            $this->assertStringContainsString(implode(', ', $tables), $result->problems[0]);
+        }
+
+        // BYPASSRLS does not come through membership.
+        self::$production->sql('CREATE ROLE bypasser BYPASSRLS; GRANT bypasser TO '.self::PLAIN);
+        $this->assertSame($tables, $this->plainClient()->facts()['rls_tables']);
+
+        self::$production->sql('ALTER ROLE '.self::PLAIN.' BYPASSRLS');
+        $facts = $this->plainClient()->facts();
+        $this->assertSame([], $facts['rls_tables']);
+        $this->assertTrue($this->pgDump(self::PLAIN, self::PLAIN_PASSWORD)->ok());
+        $this->assertSame([], $this->preflight($facts, $access)->problems);
+        $this->assertSame([], Preflight::dumpOnly($facts, $this->clients(), $access)->problems);
+    }
+
+    public function test_rls_tables_for_a_plain_owner(): void
+    {
+        $owner = fn (): array => $this->client('app_owner', self::productionPassword('app_owner'))->facts()['rls_tables'];
+        $this->assertSame([], $owner());
+
+        $this->sourceSql('ALTER TABLE app.documents FORCE ROW LEVEL SECURITY');
+
+        $this->assertSame(['app.documents'], $owner());
+        $this->assertSame([], $this->client('prod_root', self::$production->password)->facts()['rls_tables']);
+    }
+
+    public function test_the_fixture_passes_preflight_and_missing_role_sql_works(): void
+    {
+        $facts = $this->client()->facts();
+        $this->assertSame([], $this->preflight($facts)->problems);
+        $this->assertSame([], $this->preflight($facts)->warnings);
+
+        self::$production->sql('CREATE ROLE "odd ""role" NOINHERIT CREATEDB; ALTER ROLE "odd ""role" SET search_path = app, "Mixed Case"; GRANT app_ro TO "odd ""role"; GRANT "odd ""role" TO app_rw');
+        $this->sourceSql('GRANT SELECT ON sales.orders TO "odd ""role"');
+        $facts = $this->client()->facts();
+        $problems = $this->preflight($facts)->problems;
+        $this->assertCount(1, $problems);
+
+        self::$local->sql(substr($problems[0], (int) strpos($problems[0], "\nCREATE ROLE")));
+        $this->assertSame([], $this->preflight($facts)->problems);
+        $this->assertSame([], $this->preflight($facts)->warnings);
+    }
+
+    public function test_preflight_refuses_the_same_cluster(): void
+    {
+        $local = PgCatalog::decode(self::$production->sql("SET search_path = pg_catalog;\n".PgCatalog::localFacts(self::SOURCE_DB)));
+        $local['system_id'] = self::$production->sql('SELECT system_identifier FROM pg_control_system()');
+        $result = Preflight::import($this->client()->facts(), $local, $this->clients(), $this->access(), []);
+
+        $this->assertStringContainsString('same cluster', implode("\n", $result->problems));
+    }
+
     public function test_source_facts_of_a_database_without_public(): void
     {
         $this->sourceSql('DROP SCHEMA public CASCADE');
@@ -411,6 +477,22 @@ class SourceClientTest extends E2ETestCase
         $config = array_filter(['username' => $user, 'password' => $password]) + config('database.connections.production');
 
         return AccessSettings::fromConnection('production', ConnectionConfig::parse($config), env(...));
+    }
+
+    private function preflight(array $source, ?AccessSettings $access = null): PreflightResult
+    {
+        $local = $this->localFacts(self::LOCAL_DB);
+        $local['system_id'] = PgCatalog::decode(self::$local->sql(PgCatalog::systemId()));
+
+        return Preflight::import($source, $local, $this->clients(), $access ?? $this->access(), []);
+    }
+
+    /** @return array<string, int> */
+    private function clients(): array
+    {
+        $set = (new PgBinaries(self::$local->binDir, new PgRunner))->sets()[0];
+
+        return array_fill_keys(['psql', 'pg_dump', 'pg_restore'], $set->major);
     }
 
     private function localFacts(string $database): array
