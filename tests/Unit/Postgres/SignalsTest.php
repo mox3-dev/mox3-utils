@@ -79,4 +79,22 @@ class SignalsTest extends TestCase
             $this->assertSame($handler, pcntl_signal_get_handler($signal));
         }
     }
+
+    public function test_restore_puts_the_async_flag_back(): void
+    {
+        if (! function_exists('pcntl_async_signals')) {
+            $this->markTestSkipped('No pcntl.');
+        }
+        $before = pcntl_async_signals();
+
+        try {
+            foreach ([false, true] as $flag) {
+                pcntl_async_signals($flag);
+                Signals::install(static fn () => null)->restore();
+                $this->assertSame($flag, pcntl_async_signals());
+            }
+        } finally {
+            pcntl_async_signals($before);
+        }
+    }
 }

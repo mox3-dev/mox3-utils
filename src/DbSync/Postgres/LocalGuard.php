@@ -34,6 +34,10 @@ final class LocalGuard
         if (in_array(strtolower($db), $forbidden, true)) {
             $problems[] = "The target database [{$db}] is a system or maintenance database and cannot be replaced.";
         }
+        // 63 bytes is Postgres's limit; libpq can read the rest as a connection string.
+        if (strlen($db) > 63 || str_contains($db, '=') || str_contains($db, '://')) {
+            $problems[] = "The target database name [{$db}] is not one the sync can use (over 63 bytes, or contains = or ://).";
+        }
         if (stripos($db, 'mox3sync_') === 0) {
             $problems[] = "The target database name [{$db}] uses the reserved prefix mox3sync_.";
         }

@@ -20,7 +20,8 @@ final class Signals
         });
 
         if (function_exists('pcntl_signal') && function_exists('pcntl_async_signals') && function_exists('pcntl_signal_get_handler')) {
-            $signals->async = pcntl_async_signals(true);
+            $signals->async = pcntl_async_signals();
+            pcntl_async_signals(true);
             foreach ([SIGINT, SIGTERM, SIGHUP] as $signal) {
                 $signals->previous[$signal] = pcntl_signal_get_handler($signal);
             }

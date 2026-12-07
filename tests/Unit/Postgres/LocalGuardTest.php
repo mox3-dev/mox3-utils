@@ -88,7 +88,8 @@ class LocalGuardTest extends TestCase
 
     public static function forbiddenDatabases(): array
     {
-        return [[''], ['postgres'], ['Postgres'], ['template0'], ['template1'], ['mox3sync_abc_new'], ['MOX3SYNC_x'], ['mox3sync_']];
+        return [[''], ['postgres'], ['Postgres'], ['template0'], ['template1'], ['mox3sync_abc_new'], ['MOX3SYNC_x'], ['mox3sync_'],
+            [str_repeat('a', 64)], ['host=db.example.com dbname=app'], ['postgres://db.example.com/app']];
     }
 
     public function test_maintenance_database_is_forbidden(): void

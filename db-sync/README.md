@@ -466,6 +466,10 @@ keep reconnecting and the swap cannot get the lock, nothing changes.
   server's `pg_dump` must be between the source's version and the local one.
 - A second local Postgres made by a physical backup of production has production's
   system identifier and is refused as the same cluster.
+- Never forward a local port or socket to another server and use it as the default
+  connection. The sync refuses if it leads to the source's own cluster or to a
+  server whose address is not local, but a forward to a third server's own loopback
+  looks local and would be replaced.
 - A materialized view whose owner is subject to row level security fails the
   restore. The live database is untouched; fix the owner or the view on the source.
 - Tablespaces are not restored. Foreign servers and `pg_cron` jobs come along and
