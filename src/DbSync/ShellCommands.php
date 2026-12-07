@@ -51,7 +51,13 @@ final class ShellCommands
         );
     }
 
-    public static function dumpOptions(bool $dataOnly): string
+    /**
+     * $readOnlySource is for a source login that has only SELECT and SHOW VIEW:
+     * events, routines and triggers are left out (EVENT and TRIGGER, which they
+     * need, also allow changes). mysqldump dumps triggers by default, so
+     * --skip-triggers is passed explicitly. Off, the options are unchanged.
+     */
+    public static function dumpOptions(bool $dataOnly, bool $readOnlySource = false): string
     {
         $opts = [
             '--single-transaction', '--quick', '--no-tablespaces',
@@ -60,10 +66,14 @@ final class ShellCommands
 
         if ($dataOnly) {
             $opts[] = '--no-create-info';
-        } else {
+        } elseif (! $readOnlySource) {
             $opts[] = '--routines';
             $opts[] = '--triggers';
             $opts[] = '--events';
+        }
+
+        if ($readOnlySource) {
+            $opts[] = '--skip-triggers';
         }
 
         return implode(' ', $opts);
@@ -97,10 +107,10 @@ final class ShellCommands
      * Options for an append pass (one trimmed table). Same base flags as the main
      * pass, but never the DB-level flags --routines/--events (already dumped once
      * in pass 1). Triggers on the trimmed table are dumped here by mysqldump's
-     * default; the table was --ignore-table'd in pass 1 so nothing duplicates.
+     * default (unless $readOnlySource, which skips them on every pass); the table was --ignore-table'd in pass 1 so nothing duplicates.
      * --no-create-info only when dumping data only, matching the main pass.
      */
-    public static function appendDumpOptions(bool $dataOnly): string
+    public static function appendDumpOptions(bool $dataOnly, bool $readOnlySource = false): string
     {
         $opts = [
             '--single-transaction', '--quick', '--no-tablespaces',
@@ -109,6 +119,10 @@ final class ShellCommands
 
         if ($dataOnly) {
             $opts[] = '--no-create-info';
+        }
+
+        if ($readOnlySource) {
+            $opts[] = '--skip-triggers';
         }
 
         return implode(' ', $opts);

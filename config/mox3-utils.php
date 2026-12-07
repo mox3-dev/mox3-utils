@@ -71,4 +71,19 @@ return [
 
     'push_remote_targets' => [],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Read-only source login
+    |--------------------------------------------------------------------------
+    |
+    | true leaves events, routines and triggers out of the dump, so the source
+    | login needs only SELECT and SHOW VIEW (EVENT and TRIGGER also allow
+    | changes). The local copy then has no production triggers, routines or
+    | events. The --read-only-source option turns it on for one run. A --backup
+    | of the local target is always complete.
+    |
+    */
+
+    'read_only_source' => false,
+
 ];

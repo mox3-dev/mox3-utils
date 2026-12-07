@@ -38,6 +38,7 @@ class SyncProductionDatabase extends Command
                             {--trim-logs : Dump configured log tables filtered to the last --log-days days instead of in full (config mox3-utils.trim_tables + --trim-table). Works over direct/tunnel/ssh access.}
                             {--log-days=30 : Retention window in days for --trim-logs}
                             {--trim-table=* : Ad-hoc trim override table:column (table may be db.table). Repeatable; wins over config.}
+                            {--read-only-source : Dump with a source login that has only SELECT and SHOW VIEW: leave events, routines and triggers out of the dump (config mox3-utils.read_only_source sets the default)}
                             {--force : Skip the destructive-action confirmation}';
 
     protected $description = 'Dump a remote MySQL database and optionally import it into a local or remote target.';
@@ -357,10 +358,16 @@ class SyncProductionDatabase extends Command
         }
     }
 
+    /** Opt-in for a SELECT and SHOW VIEW source login: the option, else the config default. */
+    private function readOnlySource(): bool
+    {
+        return (bool) $this->option('read-only-source') || (bool) config('mox3-utils.read_only_source', false);
+    }
+
     /** The original single-pass full dump — unchanged behavior. */
     private function fullDump(AccessSettings $source, string $dumpFile): void
     {
-        $options = ShellCommands::dumpOptions((bool) $this->option('data-only'));
+        $options = ShellCommands::dumpOptions((bool) $this->option('data-only'), $this->readOnlySource());
 
         if ($source->isSsh()) {
             $command = ShellCommands::sshDumpCommand(
@@ -385,8 +392,8 @@ class SyncProductionDatabase extends Command
     private function trimmedDump(AccessSettings $source, string $dumpFile, TrimPlan $plan): void
     {
         $dataOnly = (bool) $this->option('data-only');
-        $mainOptions = ShellCommands::dumpOptions($dataOnly);
-        $appendOptions = ShellCommands::appendDumpOptions($dataOnly);
+        $mainOptions = ShellCommands::dumpOptions($dataOnly, $this->readOnlySource());
+        $appendOptions = ShellCommands::appendDumpOptions($dataOnly, $this->readOnlySource());
         $days = (int) $this->option('log-days');
         $ssh = $source->isSsh();
         $cnf = $ssh ? null : $this->optionFileFor($source);

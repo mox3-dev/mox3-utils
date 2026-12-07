@@ -283,4 +283,48 @@ class ShellCommandsTest extends TestCase
         $where = ShellCommands::retentionCutoffSql('we`ird', 'datetime', 30);
         $this->assertStringStartsWith('`we``ird` >=', $where);
     }
+
+    public function test_read_only_source_dump_leaves_out_events_routines_and_triggers(): void
+    {
+        foreach ([false, true] as $dataOnly) {
+            $opts = ShellCommands::dumpOptions($dataOnly, true);
+            $this->assertStringContainsString('--skip-triggers', $opts);
+            $this->assertStringNotContainsString('--routines', $opts);
+            $this->assertStringNotContainsString('--events', $opts);
+            $this->assertStringNotContainsString(' --triggers', $opts);
+            $this->assertStringContainsString('--single-transaction', $opts);
+            $this->assertStringContainsString('--no-tablespaces', $opts);
+        }
+    }
+
+    public function test_read_only_source_append_pass_skips_triggers(): void
+    {
+        foreach ([false, true] as $dataOnly) {
+            $this->assertStringContainsString('--skip-triggers', ShellCommands::appendDumpOptions($dataOnly, true));
+        }
+    }
+
+    public function test_dump_options_are_unchanged_with_the_opt_in_off(): void
+    {
+        $this->assertSame(
+            '--single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --default-character-set=utf8mb4 --routines --triggers --events',
+            ShellCommands::dumpOptions(false)
+        );
+        $this->assertSame(ShellCommands::dumpOptions(false), ShellCommands::dumpOptions(false, false));
+        $this->assertSame(ShellCommands::appendDumpOptions(false), ShellCommands::appendDumpOptions(false, false));
+        $this->assertStringNotContainsString('--skip-triggers', ShellCommands::appendDumpOptions(false));
+    }
+
+    public function test_read_only_options_reach_every_ssh_and_direct_pass(): void
+    {
+        $main = ShellCommands::dumpOptions(false, true);
+        $append = ShellCommands::appendDumpOptions(false, true);
+
+        $ssh = ShellCommands::sshDumpCommand('u@h', 'app', $main, 'u', 'p', '/tmp/o.gz', ['log']);
+        $this->assertStringContainsString('--skip-triggers', $ssh->stdin);
+        $sshAppend = ShellCommands::sshAppendCommand('u@h', 'app', 'log', $append, 'u', 'p', 'x > 1', '/tmp/o.gz');
+        $this->assertStringContainsString('--skip-triggers', $sshAppend->stdin);
+        $this->assertStringContainsString('--skip-triggers', ShellCommands::directDumpCommand('mysqldump', '/c', $main, 'app', '/tmp/o.gz'));
+        $this->assertStringContainsString('--skip-triggers', ShellCommands::appendDumpCommand('mysqldump', '/c', $append, 'app', 'log', 'x > 1', '/tmp/o.gz'));
+    }
 }
