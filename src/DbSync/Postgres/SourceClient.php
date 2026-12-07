@@ -80,10 +80,101 @@ final class SourceClient
         return $versions;
     }
 
-    /** Write a custom-format dump of the source database to a local file. */
+    /**
+     * Write a custom-format dump of the source database to a local file. The file is deleted if anything
+     * goes wrong. pg_dump warnings (exit code 0) are not an error: DumpFile::verify() and the inventory
+     * check judge the result.
+     *
+     * @param  string  $file  from DumpFile::create()
+     * @param  string  $pgDumpBin  local pg_dump; over ssh the server's own pg_dump runs instead
+     */
     public function dump(string $file, bool $dataOnly, string $pgDumpBin): void
     {
-        throw new \LogicException('The Postgres dump is not implemented yet.');
+        $handle = self::openEmpty($file);
+        $done = false;
+
+        try {
+            $result = $this->access->isSsh()
+                ? $this->dumpOverSsh($handle, $file, $dataOnly)
+                : $this->dumpHere($file, $dataOnly, $pgDumpBin);
+            if (! $result->ok()) {
+                throw $this->failure($result, 'dump');
+            }
+            if (! @fflush($handle) || ! @fclose($handle)) {
+                throw self::writeFailed($file);
+            }
+            $done = true;
+        } finally {
+            if (! $done) {
+                if (is_resource($handle)) {
+                    fclose($handle);
+                }
+                @unlink($file);
+            }
+        }
+    }
+
+    private function dumpHere(string $file, bool $dataOnly, string $pgDumpBin): PgResult
+    {
+        $passFile = PgPassFile::create($this->endpoint->password);
+
+        try {
+            return $this->runner->run(
+                PgCommands::dumpArgs($pgDumpBin, $dataOnly, $file),
+                PgCommands::env($this->endpoint, $passFile->path(), true),
+                throw: false,
+            );
+        } finally {
+            $passFile->remove();
+        }
+    }
+
+    /** @param  resource  $handle */
+    private function dumpOverSsh($handle, string $file, bool $dataOnly): PgResult
+    {
+        return $this->runner->run(
+            $this->sshArgs(),
+            stdin: PgCommands::remoteScript($this->endpoint, true, PgCommands::dumpArgs('pg_dump', $dataOnly)),
+            onStdout: static function (string $chunk) use ($handle, $file): void {
+                // Silenced because Laravel turns the notice into its own exception. A short write is a full disk.
+                if (@fwrite($handle, $chunk) !== strlen($chunk)) {
+                    throw self::writeFailed($file);
+                }
+            },
+            throw: false,
+        );
+    }
+
+    /** @return resource */
+    private static function openEmpty(string $file)
+    {
+        $umask = umask(0077);
+
+        try {
+            $handle = @fopen($file, 'cb');
+        } finally {
+            umask($umask);
+        }
+
+        if ($handle === false) {
+            throw new \RuntimeException("Could not open the dump file [{$file}].");
+        }
+        // A failed dump deletes the file, so it must never start on one that holds something.
+        if ((fstat($handle)['size'] ?? null) !== 0) {
+            fclose($handle);
+            throw new \RuntimeException("Refusing to overwrite the file [{$file}].");
+        }
+        if (! @chmod($file, 0600)) {
+            fclose($handle);
+            throw new \RuntimeException("Could not make the dump file [{$file}] private.");
+        }
+
+        return $handle;
+    }
+
+    private static function writeFailed(string $file): \RuntimeException
+    {
+        return new \RuntimeException("Could not write the dump file [{$file}]. Is the disk full?");
     }
 
     private function psql(string $sql): PgResult
@@ -115,11 +206,11 @@ final class SourceClient
         return PgCommands::sshArgs((string) $this->access->sshTarget);
     }
 
-    private function failure(PgResult $result): \RuntimeException
+    private function failure(PgResult $result, string $what = 'query'): \RuntimeException
     {
         $message = trim($result->stderr);
         if ($message === '') {
-            $message = "The source query failed with exit code {$result->exitCode}.";
+            $message = "The source {$what} failed with exit code {$result->exitCode}.";
         }
         if (str_contains($message, 'unsupported startup parameter')) {
             $message .= "\nThis looks like a connection pooler. Use the direct host of the source database.";
