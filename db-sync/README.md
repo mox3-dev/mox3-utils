@@ -212,12 +212,13 @@ one table in full.
   `direct` access and a loopback or socket host, or a host listed in
   `mox3-utils.local_hosts`. `--force` does not override this.
 - `--push-remote` is off unless the target connection is listed in
-  `mox3-utils.push_remote_targets`. It also requires `--force`.
+  `mox3-utils.push_remote_targets`. It also requires `--force`, and everything in
+  "What `--push-remote` refuses" below.
 - It refuses to overwrite a database it is dumping. All `--databases` pairs are
   checked before the first one runs. When a target has the same database name as a
   source, it also asks both servers, before any dump, whether they are the same one
   (a named lock held on the target and looked up from the source). If they cannot
-  answer, a push is refused and a local import continues with a warning.
+  answer, a local import continues with a warning. A push has stricter checks.
 - It refuses a tunnel whose `TUNNEL_LOCAL_PORT` is also the other connection's local
   port, because the target could then be the source's server.
 
@@ -226,6 +227,51 @@ one table in full.
 'local_hosts' => ['mysql'],              // Docker or Sail service names
 'push_remote_targets' => ['staging'],    // connections --push-remote may erase
 ```
+
+### What `--push-remote` refuses
+
+All of this runs before the first dump or drop. `--force` does not override it.
+
+- **A production connection as the target.** Connections named `production` or
+  `prod` (any case), and every name in `mox3-utils.production_connections`, can
+  never be a target, even if listed in `push_remote_targets`.
+- **Any database on a protected server.** The target may not be on the same server
+  as the source or any production connection, whatever the database names. The
+  settings are compared first, then each MySQL server is asked live (over its own
+  tunnel or ssh). If one cannot answer, the push is refused, so production must be
+  reachable during a push. A staging database on the production server cannot be a
+  push target.
+- **A target that does not say it may be erased.** Each target database must be
+  missing, be empty, or hold a table named `mox3_sync_target`.
+- **A tunnel whose local port is already in use.** Close the tunnel that has it.
+
+```php
+// config/mox3-utils.php: every connection that reaches production, under any name
+'production_connections' => ['production', 'production_readonly'],
+```
+
+**One-time step per target database.** The first push into a database that has data
+is refused and prints the SQL to run there:
+
+```sql
+CREATE TABLE `staging_app`.`mox3_sync_target` (id TINYINT PRIMARY KEY);
+```
+
+**Run it only on a database that is safe to erase, and never on production.** Check
+which server you are on first (`SELECT @@hostname;`). Each push puts the table back,
+so it is needed once. The table is never in a dump or a `--backup` file, and the push
+warns if the source has it.
+
+These checks lower the risk. The guarantee is production credentials that cannot
+write: give every production connection a login with only `SELECT` and `SHOW VIEW`
+(see `--read-only-source` above), and use a login for the target that does not exist
+on production.
+
+### Upgrading to 0.4.4
+
+Only `--push-remote` changes. Projects that use it: list every production connection
+in `production_connections`, then do the one-time step above for each target database.
+A published config without the key gets the default.
 
 ### Upgrading to 0.4.2
 

@@ -6,6 +6,9 @@ final class ShellCommands
 {
     public const CHARSET = 'utf8mb4';
 
+    /** A database holding this table may be erased by --push-remote. Never dumped. */
+    public const MARKER = 'mox3_sync_target';
+
     public static function sameEndpoint(string $hostA, int $portA, string $hostB, int $portB): bool
     {
         return $hostA === $hostB && $portA === $portB;
@@ -49,6 +52,56 @@ final class ShellCommands
             $name,
             $charset
         );
+    }
+
+    /**
+     * The reset for a push. The proof is checked again on the connection that
+     * drops, in case the host now resolves to another server: either statement
+     * is an error, which stops the client, if the database is not as expected.
+     * The marker comes back at once, so a failed import can be rerun.
+     */
+    public static function pushResetSql(string $database, bool $empty): string
+    {
+        $proof = $empty
+            ? 'SELECT 1 FROM DUAL WHERE IF('.self::contentsSql($database).' > 0, (SELECT 1 UNION ALL SELECT 2), 0)'
+            : self::markerProofSql($database);
+
+        return $proof.'; '.self::resetDatabaseSql($database).' '.self::createMarkerSql($database);
+    }
+
+    public static function createMarkerSql(string $database): string
+    {
+        return 'CREATE TABLE '.self::markerTable($database).' (id TINYINT PRIMARY KEY);';
+    }
+
+    /** An error unless the marker exists, resolving the name exactly as DROP DATABASE does. */
+    public static function markerProofSql(string $database): string
+    {
+        return 'SELECT 1 FROM '.self::markerTable($database).' LIMIT 0';
+    }
+
+    /**
+     * Expression counting everything in a database. Case is ignored because some
+     * servers ignore it; hex, so the name needs no escaping under any sql_mode.
+     */
+    public static function contentsSql(string $database): string
+    {
+        $name = 'LOWER(_utf8mb4 0x'.bin2hex($database).')';
+
+        return "((SELECT COUNT(*) FROM information_schema.tables WHERE LOWER(table_schema) = {$name})"
+            ." + (SELECT COUNT(*) FROM information_schema.routines WHERE LOWER(routine_schema) = {$name})"
+            ." + (SELECT COUNT(*) FROM information_schema.events WHERE LOWER(event_schema) = {$name}))";
+    }
+
+    public static function holdsMarkerSql(string $database): string
+    {
+        return "SELECT CONCAT('moxmarker=', COUNT(*)) FROM information_schema.tables WHERE LOWER(table_schema) = LOWER(_utf8mb4 0x"
+            .bin2hex($database).") AND LOWER(table_name) = '".self::MARKER."'";
+    }
+
+    private static function markerTable(string $database): string
+    {
+        return '`'.str_replace('`', '``', $database).'`.`'.self::MARKER.'`';
     }
 
     /**

@@ -173,6 +173,7 @@ class SyncProductionSafetyTest extends TestCase
         $this->assertRefused('mox3-utils.push_remote_targets', $options);
 
         $this->app['config']->set('mox3-utils.push_remote_targets', ['staging']);
+        $this->shim->env('SHIM_LOCK_SEEN', 'moxlock=0');
         $this->assertReachesSsh($options);
     }
 

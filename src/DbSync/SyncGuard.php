@@ -41,9 +41,32 @@ final class SyncGuard
         return "Refusing to import: the default connection's host '{$host}' is not local. If it is a database on this machine (a Docker or Sail service name), add it to mox3-utils.local_hosts.";
     }
 
-    /** @param array<mixed> $allowed config mox3-utils.push_remote_targets */
-    public static function pushTargetRefusal(string $connection, array $allowed): ?string
+    /**
+     * Always 'production' and 'prod', plus the configured names. Case is ignored.
+     *
+     * @param array<mixed> $configured config mox3-utils.production_connections
+     */
+    public static function isProductionConnection(string $connection, array $configured): bool
     {
+        foreach (['production', 'prod', ...array_values($configured)] as $name) {
+            if (is_string($name) && strcasecmp(trim($name), trim($connection)) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<mixed> $allowed config mox3-utils.push_remote_targets
+     * @param array<mixed> $production config mox3-utils.production_connections
+     */
+    public static function pushTargetRefusal(string $connection, array $allowed, array $production = []): ?string
+    {
+        if (self::isProductionConnection($connection, $production)) {
+            return "Refusing to push: '{$connection}' is a production connection. Nothing overrides this.";
+        }
+
         return in_array($connection, $allowed, true)
             ? null
             : "--push-remote is off for '{$connection}'. To allow erasing that database, add '{$connection}' to mox3-utils.push_remote_targets.";
@@ -63,6 +86,16 @@ final class SyncGuard
         $database = self::sharedDatabase($pairs);
         if ($database !== null && self::sameServer($source, $target)) {
             return "Refusing to overwrite '{$database}' with itself (source and target resolve to the same endpoint).";
+        }
+
+        return null;
+    }
+
+    /** A push target may not be on this server at all, whatever the database names. $anyPort: the other is not MySQL, so only hosts compare. */
+    public static function pushServerRefusal(AccessSettings $target, string $connection, AccessSettings $protected, bool $anyPort = false): ?string
+    {
+        if (self::sameServer($target, $protected, $anyPort) || self::shareLocalPort($target, $protected)) {
+            return "Refusing to push: the target is on the same server as '{$connection}', or uses the same local port. Nothing on that server may be a push target.";
         }
 
         return null;
@@ -117,11 +150,11 @@ final class SyncGuard
             && self::isLoopbackOrSocket($b->effectiveHost());
     }
 
-    private static function sameServer(AccessSettings $a, AccessSettings $b): bool
+    private static function sameServer(AccessSettings $a, AccessSettings $b, bool $anyPort = false): bool
     {
         foreach (self::places($a) as [$hostA, $portA]) {
             foreach (self::places($b) as [$hostB, $portB]) {
-                if ($hostA === $hostB && ($portA === $portB || $portA === null || $portB === null)) {
+                if ($hostA === $hostB && ($anyPort || $portA === $portB || $portA === null || $portB === null)) {
                     return true;
                 }
             }
