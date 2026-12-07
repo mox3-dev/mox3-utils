@@ -63,6 +63,35 @@ final class UnitTest extends TestCase
         }
     }
 
+    public function test_a_failed_probe_shows_stdout_safely_and_a_failed_dump_never_does(): void
+    {
+        $dir = sys_get_temp_dir().'/mwpsr'.bin2hex(random_bytes(4));
+        mkdir($dir);
+        $this->files[] = "{$dir}/ssh";
+        file_put_contents("{$dir}/ssh", "#!/bin/sh\nprintf 'mox3\\ttable\\tprivate\\n\\033[2JERROR: why\\n%0500d' 7\nexit 3\n");
+        chmod("{$dir}/ssh", 0700);
+        $path = getenv('PATH');
+        putenv("PATH={$dir}:{$path}");
+        $messages = [];
+        $remote = new Remote(new Shell, 'host', 'sites/x');
+        foreach ([fn () => $remote->probe('wp_'), fn () => $remote->dump($this->files[] = "{$dir}.sql", [])] as $call) {
+            try {
+                $call();
+            } catch (RuntimeException $e) {
+                $messages[] = $e->getMessage();
+            }
+        }
+        putenv("PATH={$path}");
+        unlink("{$dir}/ssh");
+        rmdir($dir);
+
+        $this->assertStringContainsString('(exit 3): [2JERROR: why 000', $messages[0]);
+        $this->assertStringNotContainsString('private', $messages[0]);
+        $this->assertStringNotContainsString("\033", $messages[0]);
+        $this->assertLessThan(420, strlen($messages[0]));
+        $this->assertSame('The production dump failed (exit 3): ', $messages[1]);
+    }
+
     public function test_remote_has_only_reading_methods(): void
     {
         $this->assertSame(['__construct', 'probe', 'dump', 'dumpStructure'], array_map(fn ($m) => $m->name, (new \ReflectionClass(Remote::class))->getMethods(\ReflectionMethod::IS_PUBLIC)));

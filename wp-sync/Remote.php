@@ -34,10 +34,23 @@ final class Remote
 
         $result = $this->wp(['db', 'query', '--skip-column-names'], stream_get_meta_data($file)['uri']);
         if ($result['code'] !== 0) {
-            throw new RuntimeException("Could not read production (is the table prefix {$prefix} there too?): {$result['err']}");
+            $reason = $result['err'] !== '' ? $result['err'] : self::reason($result['out']);
+            throw new RuntimeException("Could not read production (is the table prefix {$prefix} there too?) (exit {$result['code']}): {$reason}");
         }
 
         return Sync::rows($result['out']);
+    }
+
+    /**
+     * What a failed probe printed: WP Engine explains itself on stdout. Without our
+     * own rows, anything a terminal would act on, or more than a glance. Not for a
+     * dump, whose stdout is customer data.
+     */
+    private static function reason(string $output): string
+    {
+        $lines = preg_grep('/\Amox3\t/', explode("\n", $output), PREG_GREP_INVERT);
+
+        return substr(trim((string) preg_replace('/[^\x20-\x7e]+/', ' ', implode(' ', $lines))), 0, 300);
     }
 
     /** @param list<string> $exclude */
@@ -66,23 +79,25 @@ final class Remote
     }
 
     /**
+     * Runs in the site's folder: WP Engine's wp does not find the site by --path.
+     *
      * @param  list<string>  $args
      * @return array{code: int, out: string, err: string}
      */
     private function wp(array $args, ?string $stdin = null, ?string $stdout = null): array
     {
-        $command = ['wp', "--path={$this->path}", ...$args];
-        foreach ($command as $token) {
+        foreach ([$this->path, ...$args] as $token) {
             // The remote shell splits the line again; these characters survive it.
             if (! preg_match('#\A[A-Za-z0-9_./,=:@-]+\z#', $token)) {
                 throw new RuntimeException("Refusing to send this to the server: {$token}");
             }
         }
 
+        // The timeouts are long because WP Engine's gateway can take half a minute to answer.
         return $this->shell->run([
             'ssh', '-a', '-T',
-            '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ClearAllForwardings=yes',
-            $this->ssh, ...$command,
+            '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=90', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10', '-o', 'ClearAllForwardings=yes',
+            $this->ssh, 'cd', $this->path, '&&', 'wp', ...$args,
         ], $stdin, $stdout);
     }
 }

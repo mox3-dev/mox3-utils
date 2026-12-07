@@ -33,7 +33,7 @@ final class PullTest extends WpSyncTestCase
         if ($this->remoteBefore !== '') {
             $this->assertSame($this->remoteBefore, $this->h->checksum('site_remote'));
             foreach ($this->h->sshLog() as $line) {
-                $this->assertMatchesRegularExpression('#\Aprod wp --path=sites/prod db (query --skip-column-names|export - --single-transaction( --exclude_tables=[a-z_,]+| --where=false --tables=[a-z_,]+)?)\z#', $line);
+                $this->assertMatchesRegularExpression('#\Aprod cd sites/(?:prod|none|\.\.) && wp db (query --skip-column-names|export - --single-transaction( --exclude_tables=[a-z_,]+| --where=false --tables=[a-z_,]+)?)\z#', $line);
             }
         }
     }
@@ -175,6 +175,8 @@ final class PullTest extends WpSyncTestCase
             'multisite locally' => [fn ($h) => $h->localSql('CREATE TABLE wp_blogs (id INT)'), 'The local site is a multisite'],
             'multisite on production' => [fn ($h) => $h->remoteSql('CREATE TABLE wp_blogs (id INT)'), 'Production is a multisite'],
             'other prefix on production' => [fn ($h) => $h->remoteSql('RENAME TABLE wp_options TO xx_options'), 'table prefix'],
+            'not the site folder' => [fn ($h) => $h->localConfig(['path' => 'sites/..']), '(exit 3): ERROR: Unable to determine the document root.'],
+            'no such folder' => [fn ($h) => $h->localConfig(['path' => 'sites/none']), 'Could not read production'],
             'ssh fails' => [fn ($h) => $h->flag('ssh-exit'), 'Connection refused'],
             'dump cut off' => [fn ($h) => $h->flag('dump-cut'), 'cut off'],
             'notice before the dump' => [fn ($h) => $h->flag('dump-notice'), 'does not start'],
